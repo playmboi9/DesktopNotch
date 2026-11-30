@@ -18,9 +18,9 @@ mod typeface;
 use mascot::{Eyes, Mascot, Reaction};
 use paint::{
     BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, FocusView, Image, Notch, OPEN_HEIGHT,
-    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Setting, Surface, TOP_OVERDRAW, Tab, Tile,
-    WIDTH, focus_action, gear_at, history_at, media_at, mute_at, output_at, output_row_at,
-    preset_at, setting_at, shelf_clear_at, tab_at, tile_at, toggle_at, volume_track,
+    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Setting, ShelfAction, ShelfLayout, Surface,
+    TOP_OVERDRAW, Tab, Tile, WIDTH, focus_action, gear_at, history_at, media_at, mute_at,
+    output_at, output_row_at, preset_at, setting_at, tab_at, toggle_at, volume_track,
 };
 use std::{
     cell::RefCell,
@@ -144,7 +144,10 @@ struct Island {
     output_open: bool,
     output_offset: usize,
     output_scroll_delta: i32,
-    output_height: f32,
+    extra_height: f32,
+    shelf_expanded: bool,
+    shelf_page: usize,
+    history_open: bool,
     tab: Tab,
     pointer: Option<(f32, f32)>,
     volume_overlay: Option<(Instant, f32)>,
@@ -242,7 +245,10 @@ impl Island {
             output_open: false,
             output_offset: 0,
             output_scroll_delta: 0,
-            output_height: 0.0,
+            extra_height: 0.0,
+            shelf_expanded: false,
+            shelf_page: 0,
+            history_open: false,
             tab: Tab::Media,
             pointer: None,
             volume_overlay: None,
@@ -382,6 +388,30 @@ impl Island {
         self.output_rows() as f32 * OUTPUT_ROW_HEIGHT
     }
 
+    fn shelf_layout(&self) -> ShelfLayout {
+        ShelfLayout::new(
+            self.history_open,
+            self.shelf_expanded,
+            self.files.len(),
+            self.shelf_page,
+            (self.monitor.bottom - self.monitor.top) as f32 / self.scale,
+        )
+    }
+
+    fn target_extra_height(&self) -> f32 {
+        match self.tab {
+            Tab::Media => self.output_target_height(),
+            Tab::Shelf => self.shelf_layout().extra_height(),
+            _ => 0.0,
+        }
+    }
+
+    fn reset_shelf_view(&mut self) {
+        self.history_open = false;
+        self.shelf_expanded = false;
+        self.shelf_page = 0;
+    }
+
     fn output_wheel_at(&self, x: i32, y: i32) -> bool {
         let rows = self.output_rows();
         rows > 0
@@ -421,7 +451,7 @@ impl Island {
             stretch: self.position.stretch(),
             thin: self.thin,
             scale: self.scale,
-            extra_height: self.output_height,
+            extra_height: self.extra_height,
         }
     }
 
@@ -450,29 +480,31 @@ impl Island {
     }
     unsafe fn draw(&self, hwnd: HWND) -> bool {
         let timer = self.timer.text();
+        let shelf = self.shelf_layout();
         let history = self
             .history
             .iter()
             .map(|entry| entry.preview.as_str())
             .collect::<Vec<_>>();
-        let tiles = self
-            .files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| Tile {
-                name: &file.name,
-                preview: file.preview.as_ref(),
-                kind: &file.kind,
-                hovered: !self.receiving && !self.outgoing && self.hovered == Some(index),
-                copied: self
-                    .copied
-                    .as_ref()
-                    .is_some_and(|(_, path)| *path == file.path),
-                drag_fade: if self.fading_tile.as_ref() == Some(&file.path) {
-                    self.fade_level
-                } else {
-                    0.0
-                },
+        let tiles = shelf
+            .range()
+            .map(|index| {
+                let file = &self.files[index];
+                Tile {
+                    name: &file.name,
+                    preview: file.preview.as_ref(),
+                    kind: &file.kind,
+                    hovered: !self.receiving && !self.outgoing && self.hovered == Some(index),
+                    copied: self
+                        .copied
+                        .as_ref()
+                        .is_some_and(|(_, path)| *path == file.path),
+                    drag_fade: if self.fading_tile.as_ref() == Some(&file.path) {
+                        self.fade_level
+                    } else {
+                        0.0
+                    },
+                }
             })
             .collect::<Vec<_>>();
         let toast = self.toast.as_ref().map(|(_, path)| {
@@ -507,6 +539,7 @@ impl Island {
                     settings_error: self.settings_error,
                     history: &history,
                     history_copied: self.history_copied.is_some(),
+                    shelf,
                     pointer: self.pointer,
                     volume_feedback: self.volume_overlay.map(|(_, value)| value),
                     time: &self.time,
@@ -523,7 +556,6 @@ impl Island {
                     tiles: &tiles,
                     receiving: self.receiving,
                     receiving_level: self.receiving_level,
-                    motion: self.motion,
                     copied: self.copied.is_some(),
                     opening: self.opening,
                     idle_level: self.idle_level,
@@ -673,7 +705,8 @@ impl Island {
             self.visible = false;
             self.file_near = false;
             self.output_open = false;
-            self.output_height = 0.0;
+            self.extra_height = 0.0;
+            self.reset_shelf_view();
             self.position
                 .resize((self.monitor.right - self.monitor.left) as f32 / self.scale);
             self.expanded = false;
@@ -733,7 +766,7 @@ impl Island {
             if self.opening >= 0.96 && self.thin == 0.0 && self.panel_hit(cursor.x, cursor.y) {
                 self.pointer = Some((x, y));
                 if self.tab == Tab::Shelf {
-                    self.hovered = tile_at(x, y, self.files.len()).map(|hit| hit.0);
+                    self.hovered = self.shelf_layout().tile_at(x, y).map(|hit| hit.0);
                 }
             }
             let dx = (x - WIDTH * 0.5).abs();
@@ -767,7 +800,7 @@ impl Island {
             || self.brightness_drag;
         let far_below = has_cursor
             && (cursor.y - self.monitor.top) as f32 / self.scale
-                > OPEN_HEIGHT + self.output_height.max(self.output_target_height()) + 36.0;
+                > OPEN_HEIGHT + self.extra_height.max(self.target_extra_height()) + 36.0;
         if self.expanded
             && !self.dismiss_on_leave
             && has_cursor
@@ -789,6 +822,9 @@ impl Island {
             self.far_since = None;
         }
         let open = self.expanded || interacting;
+        if !open || self.tab != Tab::Shelf {
+            self.reset_shelf_view();
+        }
         if !open || self.tab != Tab::Media {
             self.output_open = false;
         }
@@ -822,16 +858,16 @@ impl Island {
             self.sync_equalizer(hwnd);
         }
         let idle = self.idle_target();
-        let output_height = self.output_target_height();
+        let extra_height = self.target_extra_height();
         let shape_changed = self.opening != target
             || self.idle_level != idle
             || self.thin != self.thin_target
-            || self.output_height != output_height;
+            || self.extra_height != extra_height;
         if !self.motion && shape_changed {
             self.opening = target;
             self.idle_level = idle;
             self.thin = self.thin_target;
-            self.output_height = output_height;
+            self.extra_height = extra_height;
             self.velocity = 0.0;
         }
         let effects =
@@ -921,8 +957,8 @@ impl Island {
         self.opening = (self.target + next).clamp(0.0, 1.0);
         let idle = self.idle_target();
         self.idle_level = approach(self.idle_level, idle, dt);
-        let output_height = self.output_target_height();
-        self.output_height = approach(self.output_height, output_height, dt);
+        let extra_height = self.target_extra_height();
+        self.extra_height = approach(self.extra_height, extra_height, dt);
         if self.mascot.enabled && self.playing() {
             self.phase = (self.phase + dt * 8.6) % std::f32::consts::TAU;
         }
@@ -947,7 +983,7 @@ impl Island {
             && !self.position.held()
             && !self.position.animating()
             && self.idle_level == idle
-            && self.output_height == output_height
+            && self.extra_height == extra_height
             && self.receiving_level == receive
             && self.fade_level == fade
         {
@@ -1287,17 +1323,43 @@ impl Island {
     }
 
     unsafe fn click_shelf(&mut self, hwnd: HWND, x: f32, y: f32) {
-        if !self.receiving && !self.files.is_empty() && shelf_clear_at(x, y) {
-            self.files.clear();
-            self.toast = None;
-            self.copied = None;
-            unsafe {
-                KillTimer(hwnd, TOAST_TIMER);
+        if self.receiving || self.outgoing {
+            return;
+        }
+        let layout = self.shelf_layout();
+        if let Some(action) = layout.action_at(x, y) {
+            match action {
+                ShelfAction::ClearFiles => {
+                    self.files.clear();
+                    self.toast = None;
+                    self.copied = None;
+                    self.shelf_page = 0;
+                    self.shelf_expanded = false;
+                    unsafe { KillTimer(hwnd, TOAST_TIMER) };
+                }
+                ShelfAction::ToggleMore => {
+                    self.shelf_expanded = !self.shelf_expanded;
+                    self.shelf_page = 0;
+                }
+                ShelfAction::ToggleHistory => {
+                    self.history_open = !self.history_open;
+                    self.shelf_page = 0;
+                }
+                ShelfAction::ClearHistory => {
+                    if !self.history.is_empty() {
+                        self.history.clear();
+                        self.history_copied = None;
+                        self.clipboard_seen = unsafe { GetClipboardSequenceNumber() };
+                    }
+                }
+                ShelfAction::Previous => self.shelf_page = layout.page() - 1,
+                ShelfAction::Next => self.shelf_page = layout.page() + 1,
             }
-        } else if let Some((tile, remove)) = tile_at(x, y, self.files.len()) {
-            if remove && !self.receiving && !self.outgoing {
+        } else if let Some((tile, remove)) = layout.tile_at(x, y) {
+            if remove {
                 self.files.remove(tile);
                 self.hovered = None;
+                self.shelf_page = self.shelf_layout().page();
             } else if let Some(file) = self.files.get(tile) {
                 self.press = Some(Press {
                     item: DragItem::File(file.path.clone()),
@@ -1308,7 +1370,9 @@ impl Island {
                     SetCapture(hwnd);
                 }
             }
-        } else if let Some(index) = history_at(x, y, self.history.len()) {
+        } else if self.history_open
+            && let Some(index) = history_at(x, y, self.history.len())
+        {
             self.press = Some(Press {
                 item: DragItem::Text(self.history[index].text.clone()),
                 x,

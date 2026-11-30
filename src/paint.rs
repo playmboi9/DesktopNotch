@@ -20,7 +20,8 @@ pub const WIDTH: f32 = 580.0;
 pub const OUTPUT_ROWS: usize = 6;
 pub const OUTPUT_ROW_HEIGHT: f32 = 26.0;
 const OUTPUT_LIST_Y: f32 = 159.0;
-const HEIGHT: f32 = 174.0 + OUTPUT_ROWS as f32 * OUTPUT_ROW_HEIGHT;
+const SHELF_ROW_HEIGHT: f32 = 82.0;
+const HEIGHT: f32 = 174.0 + 2.0 * SHELF_ROW_HEIGHT;
 pub const OPEN_HEIGHT: f32 = 165.0;
 pub const TOP_OVERDRAW: i32 = 2;
 const LEFT: f32 = 28.0;
@@ -154,6 +155,139 @@ const CLEAR_RECT: RectF = RectF {
     Width: 74.0,
     Height: 18.0,
 };
+const SHELF_MORE: RectF = RectF {
+    X: 145.0,
+    Y: 43.0,
+    Width: 74.0,
+    Height: 20.0,
+};
+const HISTORY_TOGGLE: RectF = RectF {
+    X: RIGHT,
+    Y: 43.0,
+    Width: 140.0,
+    Height: 20.0,
+};
+const HISTORY_CLEAR: RectF = RectF {
+    X: 465.0,
+    Y: 43.0,
+    Width: 83.0,
+    Height: 20.0,
+};
+
+pub enum ShelfAction {
+    ClearFiles,
+    ToggleMore,
+    ToggleHistory,
+    ClearHistory,
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Copy)]
+pub struct ShelfLayout {
+    pub history_open: bool,
+    pub expanded: bool,
+    count: usize,
+    rows: usize,
+    page: usize,
+}
+
+impl ShelfLayout {
+    pub fn new(
+        history_open: bool,
+        expanded: bool,
+        count: usize,
+        page: usize,
+        available_height: f32,
+    ) -> Self {
+        let mut layout = Self {
+            history_open,
+            expanded,
+            count,
+            rows: 1,
+            page: 0,
+        };
+        if expanded {
+            let extra_rows = ((available_height - OPEN_HEIGHT) / SHELF_ROW_HEIGHT)
+                .floor()
+                .clamp(0.0, 2.0) as usize;
+            layout.rows = count.div_ceil(layout.columns()).clamp(1, 1 + extra_rows);
+            layout.page = page.min(layout.pages() - 1);
+        }
+        layout
+    }
+
+    fn columns(self) -> usize {
+        if self.history_open { 2 } else { 3 }
+    }
+    fn capacity(self) -> usize {
+        self.columns() * self.rows
+    }
+    fn pages(self) -> usize {
+        self.count.div_ceil(self.capacity()).max(1)
+    }
+    pub fn page(self) -> usize {
+        self.page
+    }
+    pub fn extra_height(self) -> f32 {
+        (self.rows - 1) as f32 * SHELF_ROW_HEIGHT
+    }
+    pub fn range(self) -> std::ops::Range<usize> {
+        let start = self.page * self.capacity();
+        start..(start + self.capacity()).min(self.count)
+    }
+    fn tile(self, index: usize) -> RectF {
+        let columns = self.columns();
+        let width = if self.history_open { 130.0 } else { 168.0 };
+        rect(
+            LEFT + (index % columns) as f32 * (width + 8.0),
+            65.0 + (index / columns) as f32 * SHELF_ROW_HEIGHT,
+            width,
+            76.0,
+        )
+    }
+    fn remove(self, index: usize) -> RectF {
+        let tile = self.tile(index);
+        rect(tile.X + tile.Width - 26.0, tile.Y + 55.0, 24.0, 20.0)
+    }
+    fn page_button(self, next: bool) -> RectF {
+        rect(
+            if next { 156.0 } else { 28.0 },
+            143.0 + self.extra_height(),
+            75.0,
+            17.0,
+        )
+    }
+    pub fn action_at(self, x: f32, y: f32) -> Option<ShelfAction> {
+        [
+            (HISTORY_TOGGLE, true, ShelfAction::ToggleHistory),
+            (HISTORY_CLEAR, self.history_open, ShelfAction::ClearHistory),
+            (CLEAR_RECT, self.count > 0, ShelfAction::ClearFiles),
+            (
+                SHELF_MORE,
+                self.count > self.columns() || self.expanded,
+                ShelfAction::ToggleMore,
+            ),
+            (
+                self.page_button(false),
+                self.expanded && self.page > 0,
+                ShelfAction::Previous,
+            ),
+            (
+                self.page_button(true),
+                self.expanded && self.page + 1 < self.pages(),
+                ShelfAction::Next,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(bounds, enabled, action)| (enabled && contains(bounds, x, y)).then_some(action))
+    }
+    pub fn tile_at(self, x: f32, y: f32) -> Option<(usize, bool)> {
+        self.range().enumerate().find_map(|(slot, index)| {
+            contains(self.tile(slot), x, y).then_some((index, contains(self.remove(slot), x, y)))
+        })
+    }
+}
 
 pub fn mute_at(x: f32, y: f32) -> bool {
     contains(MUTE_RECT, x, y)
@@ -174,10 +308,6 @@ fn output_row(index: usize) -> RectF {
 
 pub fn output_row_at(x: f32, y: f32, rows: usize) -> Option<usize> {
     (0..rows).find(|&index| contains(output_row(index), x, y))
-}
-
-pub fn shelf_clear_at(x: f32, y: f32) -> bool {
-    contains(CLEAR_RECT, x, y)
 }
 
 fn toggle_rect(index: usize) -> RectF {
@@ -283,6 +413,7 @@ pub struct Scene<'a> {
     pub settings_error: Option<&'static str>,
     pub history: &'a [&'a str],
     pub history_copied: bool,
+    pub shelf: ShelfLayout,
     pub pointer: Option<(f32, f32)>,
     pub volume_feedback: Option<f32>,
     pub time: &'a str,
@@ -299,7 +430,6 @@ pub struct Scene<'a> {
     pub tiles: &'a [Tile<'a>],
     pub receiving: bool,
     pub receiving_level: f32,
-    pub motion: bool,
     pub copied: bool,
     pub opening: f32,
     pub idle_level: f32,
@@ -334,22 +464,6 @@ impl Notch {
     pub fn local_x(self, x: f32) -> f32 {
         (x - self.center) / self.stretch + WIDTH * 0.5
     }
-}
-
-fn tile_rect(index: usize) -> RectF {
-    rect(
-        LEFT + (index % 2) as f32 * 136.0,
-        65.0 + (index / 2) as f32 * 25.0,
-        132.0,
-        22.0,
-    )
-}
-
-pub fn tile_at(x: f32, y: f32, count: usize) -> Option<(usize, bool)> {
-    (0..count).find_map(|index| {
-        let bounds = tile_rect(index);
-        contains(bounds, x, y).then_some((index, x >= bounds.X + bounds.Width - 22.0))
-    })
 }
 
 pub struct Surface {
@@ -897,16 +1011,18 @@ unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_
             },
         );
         draw_gear(graphics, scene);
-        solid(SEPARATOR, |brush| {
-            GdipFillRectangle(
-                graphics,
-                brush,
-                RULE_X,
-                44.0,
-                1.0 / scene.notch.scale,
-                100.0,
-            );
-        });
+        if scene.tab != Tab::Shelf || scene.shelf.history_open {
+            solid(SEPARATOR, |brush| {
+                GdipFillRectangle(
+                    graphics,
+                    brush,
+                    RULE_X,
+                    44.0,
+                    1.0 / scene.notch.scale,
+                    100.0,
+                );
+            });
+        }
         match scene.tab {
             Tab::Media => draw_media(graphics, font, scene),
             Tab::Shelf => draw_shelf(graphics, font, scene),
@@ -1475,18 +1591,12 @@ unsafe fn draw_focus(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'
 
 unsafe fn draw_history(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
     unsafe {
-        font.draw(
-            graphics,
-            "История буфера",
-            rect(RIGHT, 44.0, 141.0, 20.0),
-            Style::heading(14.0, TEXT),
-        );
         if scene.history_copied {
             label(
                 graphics,
                 font,
                 "Скопировано",
-                rect(468.0, 44.0, 80.0, 20.0),
+                rect(RIGHT, 145.0, 120.0, 16.0),
                 11.0,
                 MUTED,
             );
@@ -1563,8 +1673,7 @@ unsafe fn artwork(
             let mut state = 0;
             GdipSaveGraphics(graphics, &mut state);
             GdipSetClipPath(graphics, path, CombineModeIntersect);
-            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            GdipDrawImageRect(graphics, image.0.cast(), x, y, size, size);
+            image.draw_fit(graphics, bounds);
             GdipRestoreGraphics(graphics, state);
         } else {
             solid(BUTTON, |brush| {
@@ -1589,136 +1698,166 @@ unsafe fn artwork(
     }
 }
 
-unsafe fn draw_shelf(graphics: *mut GpGraphics, typeface: &Typeface, scene: &Scene<'_>) {
-    let intensity = scene.receiving_level;
+unsafe fn draw_shelf(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+    let layout = scene.shelf;
     unsafe {
-        draw_history(graphics, typeface, scene);
         if scene.receiving {
-            shelf_border(graphics, rect(24.0, 42.0, 276.0, 103.0), intensity);
+            let width = if layout.history_open { 276.0 } else { 528.0 };
+            shelf_border(
+                graphics,
+                rect(24.0, 42.0, width, 117.0 + layout.extra_height()),
+                scene.receiving_level,
+            );
         }
-
-        let empty = scene.tiles.is_empty();
-        let top = if empty { 85.0 } else { 44.0 };
-        let lift = if scene.motion { 3.0 * intensity } else { 0.0 };
-        let accent = if scene.receiving || scene.copied {
-            TEXT
-        } else {
-            MUTED
-        };
         let caption = if scene.receiving {
             "Отпусти, чтобы добавить"
         } else if scene.copied {
             "Скопировано"
         } else {
-            if empty {
-                "Перетащи файлы сюда"
-            } else {
-                "Файлы и скриншоты"
-            }
+            "Файлы и скриншоты"
         };
-        drop_icon(
-            graphics,
-            if empty { 83.0 } else { 38.0 },
-            top + 4.0 - lift,
-            accent,
-        );
         label(
             graphics,
-            typeface,
+            font,
             caption,
             rect(
-                if empty { 105.0 } else { 58.0 },
-                top,
-                if scene.receiving { 205.0 } else { 174.0 },
+                LEFT,
+                43.0,
+                if scene.receiving { 204.0 } else { 115.0 },
                 20.0,
             ),
-            12.0,
-            accent,
+            11.0,
+            TEXT,
         );
-
-        if !empty && !scene.receiving {
-            text_control(
-                graphics,
-                typeface,
-                "Очистить",
-                CLEAR_RECT,
-                MUTED,
-                hovered(scene, CLEAR_RECT),
-            );
-        }
-        for (index, tile) in scene.tiles.iter().enumerate() {
-            let card = tile_rect(index);
-            let (x, y) = (card.X, card.Y);
-            if tile.hovered {
-                rounded(graphics, card, 6.0, HOVER);
+        if !scene.receiving {
+            if layout.count > 0 {
+                text_control(
+                    graphics,
+                    font,
+                    "Очистить",
+                    CLEAR_RECT,
+                    MUTED,
+                    hovered(scene, CLEAR_RECT),
+                );
             }
-            artwork(
-                graphics,
-                typeface,
-                tile.preview,
-                x + 5.0,
-                y + 3.0,
-                17.0,
-                5.0,
-                tile.kind,
-            );
+            if layout.count > layout.columns() || layout.expanded {
+                let title = if layout.expanded {
+                    "Свернуть".to_owned()
+                } else {
+                    format!("Ещё {}", layout.count - layout.columns())
+                };
+                text_control(
+                    graphics,
+                    font,
+                    &title,
+                    SHELF_MORE,
+                    TEXT,
+                    hovered(scene, SHELF_MORE),
+                );
+            }
+        }
+        let history_title = if layout.history_open {
+            "Буфер обмена ▴"
+        } else {
+            "Буфер обмена ▾"
+        };
+        text_control(
+            graphics,
+            font,
+            history_title,
+            HISTORY_TOGGLE,
+            TEXT,
+            hovered(scene, HISTORY_TOGGLE),
+        );
+        if layout.history_open {
+            if !scene.history.is_empty() {
+                text_control(
+                    graphics,
+                    font,
+                    "Очистить",
+                    HISTORY_CLEAR,
+                    MUTED,
+                    hovered(scene, HISTORY_CLEAR),
+                );
+            }
+            draw_history(graphics, font, scene);
+        }
+
+        if layout.count == 0 {
+            drop_icon(graphics, LEFT + 1.0, 99.0, MUTED);
             label(
                 graphics,
-                typeface,
-                tile.name,
-                rect(x + 27.0, y, 82.0, card.Height),
+                font,
+                "Перетащи файлы сюда",
+                rect(LEFT + 22.0, 94.0, 230.0, 22.0),
                 12.0,
+                MUTED,
+            );
+        }
+        for (slot, tile) in scene.tiles.iter().enumerate() {
+            let card = layout.tile(slot);
+            rounded(
+                graphics,
+                card,
+                7.0,
+                if tile.hovered { HOVER } else { BUTTON },
+            );
+            let preview = rect(card.X + 5.0, card.Y + 4.0, card.Width - 10.0, 50.0);
+            if let Some(image) = tile.preview {
+                image.draw_fit(graphics, preview);
+            } else {
+                font.draw(
+                    graphics,
+                    tile.kind,
+                    preview,
+                    Style {
+                        centered: true,
+                        ..Style::medium(16.0, MUTED)
+                    },
+                );
+            }
+            label(
+                graphics,
+                font,
+                tile.name,
+                rect(card.X + 7.0, card.Y + 55.0, card.Width - 34.0, 20.0),
+                11.0,
                 TEXT,
             );
             if tile.hovered || tile.copied {
-                let mut pen = null_mut();
-                let color = if tile.copied { TEXT } else { MUTED };
-                if GdipCreatePen1(color, 1.4, UnitPixel, &mut pen) == Ok {
-                    let center = x + card.Width - 11.0;
-                    let middle = y + card.Height * 0.5;
-                    if tile.hovered {
-                        GdipDrawLine(
-                            graphics,
-                            pen,
-                            center - 3.0,
-                            middle - 3.0,
-                            center + 3.0,
-                            middle + 3.0,
-                        );
-                        GdipDrawLine(
-                            graphics,
-                            pen,
-                            center - 3.0,
-                            middle + 3.0,
-                            center + 3.0,
-                            middle - 3.0,
-                        );
-                    } else {
-                        GdipDrawLine(
-                            graphics,
-                            pen,
-                            center - 4.0,
-                            middle,
-                            center - 1.0,
-                            middle + 3.0,
-                        );
-                        GdipDrawLine(
-                            graphics,
-                            pen,
-                            center - 1.0,
-                            middle + 3.0,
-                            center + 5.0,
-                            middle - 3.0,
-                        );
-                    }
-                    GdipDeletePen(pen);
-                }
+                let remove = layout.remove(slot);
+                text_control(
+                    graphics,
+                    font,
+                    if tile.hovered { "×" } else { "✓" },
+                    remove,
+                    TEXT,
+                    tile.hovered && hovered(scene, remove),
+                );
             }
             if tile.drag_fade > 0.0 {
-                // Composite the tile toward the shelf color without moving its hit target.
                 let alpha = (116.0 * tile.drag_fade).round() as u32;
                 rounded(graphics, card, 7.0, alpha << 24);
             }
+        }
+        if layout.expanded && layout.pages() > 1 {
+            for (next, name, available) in [
+                (false, "Назад", layout.page > 0),
+                (true, "Далее", layout.page + 1 < layout.pages()),
+            ] {
+                if available {
+                    let area = layout.page_button(next);
+                    text_control(graphics, font, name, area, TEXT, hovered(scene, area));
+                }
+            }
+            label(
+                graphics,
+                font,
+                &format!("{} / {}", layout.page + 1, layout.pages()),
+                rect(111.0, 143.0 + layout.extra_height(), 44.0, 17.0),
+                11.0,
+                MUTED,
+            );
         }
     }
 }
@@ -1808,7 +1947,7 @@ unsafe fn transport(
     }
 }
 
-pub struct Image(*mut GpBitmap);
+pub struct Image(*mut GpBitmap, (f32, f32));
 
 enum Preview {
     Cover,
@@ -1817,6 +1956,22 @@ enum Preview {
 }
 
 impl Image {
+    unsafe fn draw_fit(&self, graphics: *mut GpGraphics, bounds: RectF) {
+        let (width, height) = self.1;
+        let scale = (bounds.Width / width).min(bounds.Height / height);
+        unsafe {
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRect(
+                graphics,
+                self.0.cast(),
+                bounds.X + (bounds.Width - width * scale) * 0.5,
+                bounds.Y + (bounds.Height - height * scale) * 0.5,
+                width * scale,
+                height * scale,
+            );
+        }
+    }
+
     pub unsafe fn from_bytes(bytes: &[u8]) -> Option<Self> {
         unsafe { Self::decode(bytes, Preview::Cover).map(|(image, _)| image) }
     }
@@ -1837,7 +1992,7 @@ impl Image {
             if GdipCreateBitmapFromStream(stream.as_raw(), &mut original) != Ok {
                 return None;
             }
-            let source = Self(original);
+            let source = Self(original, (0.0, 0.0));
             let (mut width, mut height) = (0, 0);
             if GdipGetImageWidth(source.0.cast(), &mut width) != Ok
                 || GdipGetImageHeight(source.0.cast(), &mut height) != Ok
@@ -1847,12 +2002,35 @@ impl Image {
             {
                 return None;
             }
+            let (w, h) = (width as f32, height as f32);
+            let (crop_x, crop_y, source_width, source_height, preview_width, preview_height) =
+                if matches!(preview, Preview::Cover) {
+                    let side = w.min(h);
+                    ((w - side) * 0.5, (h - side) * 0.5, side, side, 112, 112)
+                } else {
+                    let scale = (208.0 / w.max(h)).min(1.0);
+                    (
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        (w * scale).round().max(1.0) as i32,
+                        (h * scale).round().max(1.0) as i32,
+                    )
+                };
             let mut thumbnail = null_mut();
-            if GdipCreateBitmapFromScan0(112, 112, 0, 0x000e200b, null_mut(), &mut thumbnail) != Ok
+            if GdipCreateBitmapFromScan0(
+                preview_width,
+                preview_height,
+                0,
+                0x000e200b,
+                null_mut(),
+                &mut thumbnail,
+            ) != Ok
             {
                 return None;
             }
-            let image = Self(thumbnail);
+            let image = Self(thumbnail, (preview_width as f32, preview_height as f32));
             let mut graphics = null_mut();
             if GdipGetImageGraphicsContext(image.0.cast(), &mut graphics) != Ok {
                 return None;
@@ -1884,18 +2062,17 @@ impl Image {
                 }
             }
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            let side = width.min(height) as f32;
             let status = GdipDrawImageRectRect(
                 graphics,
                 source.0.cast(),
                 0.0,
                 0.0,
-                112.0,
-                112.0,
-                (width as f32 - side) * 0.5,
-                (height as f32 - side) * 0.5,
-                side,
-                side,
+                preview_width as f32,
+                preview_height as f32,
+                crop_x,
+                crop_y,
+                source_width,
+                source_height,
                 UnitPixel,
                 attributes,
                 0,

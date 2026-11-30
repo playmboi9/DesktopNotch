@@ -51,7 +51,7 @@ use windows_sys::{
     core::GUID,
 };
 
-pub const CAPACITY: usize = 5;
+pub const CAPACITY: usize = 30;
 const PNG_ENCODER: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 

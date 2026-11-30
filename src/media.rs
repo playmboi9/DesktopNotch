@@ -1,7 +1,8 @@
 use std::{
+    sync::Arc,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Media::Control::{
@@ -33,7 +34,63 @@ pub struct Track {
     pub artist: String,
     pub playing: bool,
     pub timeline: Option<Timeline>,
-    pub cover: Option<std::sync::Arc<[u8]>>,
+    pub cover: Option<Arc<[u8]>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TrackKey {
+    source: String,
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    number: i32,
+}
+
+#[derive(Default)]
+struct Artwork {
+    track: Option<TrackKey>,
+    cover: Option<Arc<[u8]>>,
+    previous_cover: Option<Arc<[u8]>>,
+    next_read: Option<Instant>,
+}
+
+impl Artwork {
+    fn read(&mut self, track: TrackKey, properties: &Properties) -> Option<Arc<[u8]>> {
+        let now = Instant::now();
+        if self.track.as_ref() != Some(&track) {
+            // Some players publish the new metadata before replacing the old thumbnail.
+            // A confirmed shared album may legitimately use the same image across tracks.
+            self.previous_cover = match self.track.as_ref() {
+                Some(old) if old.source == track.source => {
+                    let same_album = !track.album.trim().is_empty()
+                        && track.album == old.album
+                        && track.album_artist == old.album_artist
+                        && (!track.album_artist.trim().is_empty() || track.artist == old.artist);
+                    if same_album && self.cover.is_some() {
+                        None
+                    } else {
+                        self.cover.take().or(self.previous_cover.take())
+                    }
+                }
+                _ => None,
+            };
+            self.cover = None;
+            self.track = Some(track);
+            self.next_read = None;
+        }
+        if self.next_read.is_none_or(|deadline| now >= deadline) {
+            let cover = thumbnail(properties)
+                .filter(|bytes| self.previous_cover.as_deref() != Some(bytes.as_slice()));
+            self.cover = match cover {
+                Some(bytes) if self.cover.as_deref() == Some(bytes.as_slice()) => self.cover.take(),
+                other => other.map(Into::into),
+            };
+            let seconds = if self.cover.is_some() { 8 } else { 2 };
+            self.next_read = Some(Instant::now() + Duration::from_secs(seconds));
+        }
+        self.cover.clone()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +164,7 @@ impl Feed {
 fn watch(input: Receiver<Command>, output: Sender<Option<Track>>) {
     let mut manager = None;
     let mut previous: Option<Track> = None;
+    let mut artwork = Artwork::default();
     let mut command = None;
     loop {
         if manager.is_none() {
@@ -147,12 +205,23 @@ fn watch(input: Receiver<Command>, output: Sender<Option<Track>>) {
             if title.trim().is_empty() && !playing {
                 return None;
             }
-            let cover = match previous.as_ref() {
-                Some(old) if old.source == source && old.title == title && old.artist == artist => {
-                    old.cover.clone()
-                }
-                _ => thumbnail(&properties).map(Into::into),
-            };
+            let cover = artwork.read(
+                TrackKey {
+                    source: source.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    album: properties
+                        .AlbumTitle()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                    album_artist: properties
+                        .AlbumArtist()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                    number: properties.TrackNumber().unwrap_or_default(),
+                },
+                &properties,
+            );
             Some(Track {
                 source,
                 title,
@@ -212,5 +281,5 @@ fn thumbnail(properties: &Properties) -> Option<Vec<u8>> {
     let read = reader.LoadAsync(size as u32).ok()?.join().ok()?;
     let mut bytes = vec![0; read as usize];
     reader.ReadBytes(&mut bytes).ok()?;
-    Some(bytes)
+    (!bytes.is_empty()).then_some(bytes)
 }
