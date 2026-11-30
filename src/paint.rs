@@ -513,7 +513,16 @@ impl Surface {
                 MatrixOrderPrepend,
             );
 
-            if scene.notch.thin < 0.45 && height >= 23.0 {
+            if scene.notch.thin >= 0.8 {
+                // Keep the tongue discernible over an equally dark window.
+                let pixel = 1.0 / self.scale;
+                rounded(
+                    graphics,
+                    rect(WIDTH * 0.5 - 13.0, 2.0 * pixel, 26.0, pixel),
+                    pixel * 0.5,
+                    0xff383838,
+                );
+            } else if scene.notch.thin < 0.45 && height >= 23.0 {
                 GdipSetClipRect(graphics, left, 0.0, width, height, CombineModeReplace);
                 if scene.opening >= 0.96 && scene.notch.thin == 0.0 {
                     draw_card(graphics, &self.typeface, &scene);

@@ -17,10 +17,11 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reading {
     pub covered: bool,
     pub game: bool,
+    window: HWND,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -40,6 +41,10 @@ pub struct Foreground {
 }
 
 impl Foreground {
+    pub fn reading(&self) -> Reading {
+        self.reading
+    }
+
     pub fn read(&mut self, island: HWND, primary_bounds: &RECT) -> Reading {
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -56,6 +61,7 @@ impl Foreground {
             } else {
                 self.inspect(hwnd, primary_bounds)
             };
+            self.reading.window = hwnd;
             self.reading
         }
     }
@@ -73,8 +79,8 @@ impl Foreground {
             }
             if self.kind == Kind::Game {
                 return Reading {
-                    covered: false,
                     game: true,
+                    ..Reading::default()
                 };
             }
 
@@ -111,17 +117,19 @@ impl Foreground {
                 && bounds.right >= monitor_bounds.right
                 && bounds.bottom >= monitor_bounds.bottom;
 
-            let game = full_screen && {
+            // The shell flag describes the session, not the foreground process.
+            let game = full_screen && self.kind == Kind::GameSurface && {
                 let borderless =
                     GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION;
                 let mut state = 0;
-                (self.kind == Kind::GameSurface && borderless)
+                borderless
                     || (SHQueryUserNotificationState(&mut state) >= 0
                         && state == QUNS_RUNNING_D3D_FULL_SCREEN)
             };
             Reading {
                 covered: on_primary && (maximized || full_screen),
                 game,
+                ..Reading::default()
             }
         }
     }
@@ -144,6 +152,8 @@ unsafe fn classify(hwnd: HWND, pid: u32) -> Kind {
         "unity.exe" | "unrealeditor.exe" | "unrealcefsubprocess.exe"
     ) || exe.contains("launcher")
         || exe.starts_with("riotclient")
+        || class.starts_with("chrome_widgetwin_")
+        || class == "mozillawindowclass"
     {
         return Kind::Regular;
     }

@@ -666,6 +666,7 @@ impl Island {
             self.visible = true;
             unsafe {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                raise_notch(hwnd);
                 self.aim(hwnd);
             }
         } else {
@@ -704,6 +705,7 @@ impl Island {
     }
 
     fn refresh_foreground(&mut self, hwnd: HWND) {
+        let previous = self.foreground.reading();
         let active = self.foreground.read(hwnd, &self.monitor);
         keep_until_stable(&mut self.covered, &mut self.uncovered_since, active.covered);
         keep_until_stable(
@@ -711,6 +713,9 @@ impl Island {
             &mut self.game_ended_since,
             active.game,
         );
+        if self.visible && !self.game_hidden && previous != active {
+            unsafe { raise_notch(hwnd) };
+        }
     }
 
     unsafe fn aim(&mut self, hwnd: HWND) {
@@ -793,7 +798,10 @@ impl Island {
             unit(open)
         };
         if target != self.target && open {
-            unsafe { self.refresh_audio() };
+            unsafe {
+                raise_notch(hwnd);
+                self.refresh_audio();
+            }
             if self.tab == Tab::Remote {
                 self.refresh_remote();
             } else if self.tab == Tab::Media {
@@ -1621,6 +1629,20 @@ unsafe fn placement(hwnd: HWND) -> Option<(Surface, RECT, POINT, f32)> {
         };
         let width = info.rcMonitor.right - info.rcMonitor.left;
         Some((Surface::new(scale, width)?, info.rcMonitor, origin, scale))
+    }
+}
+
+unsafe fn raise_notch(hwnd: HWND) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 
