@@ -1,0 +1,47 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build DesktopNotch for Windows x64
+        shell: pwsh
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked
+
+      - name: Package the executable and license notices
+        shell: pwsh
+        run: |
+          Compress-Archive -LiteralPath @(
+            'target/release/DesktopNotch.exe'
+            'LICENSE'
+            'assets/Inter-OFL.txt'
+          ) -DestinationPath 'DesktopNotch-windows-x64.zip'
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @('target/release/DesktopNotch.exe', 'DesktopNotch-windows-x64.zip')
+          gh release view "$tag" --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" @assets --clobber
+          } else {
+            gh release create "$tag" @assets --verify-tag --generate-notes --title "DesktopNotch $tag"
+          }

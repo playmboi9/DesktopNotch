@@ -1,2 +1,10 @@
 /.tools/
 /target/
+/config.json
+/position.json
+/mascot.json
+*.tmp
+*.bak
+*.swp
+Thumbs.db
+Desktop.ini

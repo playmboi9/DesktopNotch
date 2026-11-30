@@ -12,8 +12,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::{Gdi::*, GdiPlus::*},
     UI::WindowsAndMessaging::{
-        CreateIconIndirect, HICON, ICONINFO, ULW_ALPHA, ULW_EX_NORESIZE, UPDATELAYEREDWINDOWINFO,
-        UpdateLayeredWindowIndirect,
+        ULW_ALPHA, ULW_EX_NORESIZE, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
     },
 };
 
@@ -38,6 +37,62 @@ pub enum Tab {
     Shelf,
     Remote,
     Focus,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    Autostart,
+    Mascot,
+    Tongue,
+    Center,
+    Exit,
+}
+
+const SETTING_TOGGLES: [(Setting, &str); 3] = [
+    (Setting::Autostart, "Запускать с Windows"),
+    (Setting::Mascot, "Живые эмоции"),
+    (Setting::Tongue, "Прятать в язычок"),
+];
+
+const GEAR: RectF = RectF {
+    X: 541.0,
+    Y: 6.0,
+    Width: 26.0,
+    Height: 24.0,
+};
+const CENTER_SETTING: RectF = RectF {
+    X: RIGHT,
+    Y: 61.0,
+    Width: 180.0,
+    Height: 28.0,
+};
+const EXIT_SETTING: RectF = RectF {
+    X: RIGHT,
+    Y: 95.0,
+    Width: 180.0,
+    Height: 28.0,
+};
+
+fn setting_row(index: usize) -> RectF {
+    rect(LEFT, 62.0 + index as f32 * 27.0, 268.0, 25.0)
+}
+
+pub fn gear_at(x: f32, y: f32) -> bool {
+    contains(GEAR, x, y)
+}
+
+pub fn setting_at(x: f32, y: f32) -> Option<Setting> {
+    if contains(CENTER_SETTING, x, y) {
+        return Some(Setting::Center);
+    }
+    if contains(EXIT_SETTING, x, y) {
+        return Some(Setting::Exit);
+    }
+    SETTING_TOGGLES
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, (setting, _))| contains(setting_row(index), x, y).then_some(setting))
 }
 
 const TABS: [(Tab, &str); 4] = [
@@ -193,65 +248,6 @@ const SEPARATOR: u32 = 0x14ffffff;
 const ACTIVE_DOT: u32 = 0xffff784f;
 const MIC_MUTED_DOT: u32 = 0xffdc2626;
 
-pub fn tray_icon() -> HICON {
-    unsafe {
-        let mut pixels = null_mut();
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = 32;
-        info.bmiHeader.biHeight = -32;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let color = CreateDIBSection(
-            null_mut(),
-            &info,
-            DIB_RGB_COLORS,
-            &mut pixels,
-            null_mut(),
-            0,
-        );
-        if color.is_null() {
-            return null_mut();
-        }
-        let mask_bits = [0u8; 128];
-        let mask = CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr().cast());
-        let icon = if !mask.is_null() && !pixels.is_null() {
-            let buffer = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), 1024);
-            buffer.fill(0);
-            for y in 8..24 {
-                let margin = match y {
-                    8..=10 => 7,
-                    21 => 7,
-                    22 => 8,
-                    23 => 10,
-                    _ => 6,
-                };
-                for x in margin..32 - margin {
-                    buffer[y * 32 + x] = TEXT;
-                }
-            }
-            for y in 13..20 {
-                for x in 11..21 {
-                    buffer[y * 32 + x] = PANEL;
-                }
-            }
-            CreateIconIndirect(&ICONINFO {
-                fIcon: 1,
-                hbmMask: mask,
-                hbmColor: color,
-                ..Default::default()
-            })
-        } else {
-            null_mut()
-        };
-        if !mask.is_null() {
-            DeleteObject(mask);
-        }
-        DeleteObject(color);
-        icon
-    }
-}
-
 pub struct Tile<'a> {
     pub name: &'a str,
     pub preview: Option<&'a Image>,
@@ -283,6 +279,8 @@ pub struct Scene<'a> {
     pub tab: Tab,
     pub remote: RemoteView,
     pub focus: FocusView<'a>,
+    pub settings: crate::config::Config,
+    pub settings_error: Option<&'static str>,
     pub history: &'a [&'a str],
     pub history_copied: bool,
     pub pointer: Option<(f32, f32)>,
@@ -878,7 +876,7 @@ unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_
             graphics,
             &summary,
             rect(
-                if scene.eyes.is_some() { 365.0 } else { 411.0 },
+                if scene.eyes.is_some() { 349.0 } else { 384.0 },
                 6.0,
                 144.0,
                 24.0,
@@ -889,6 +887,7 @@ unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_
                 ..Style::body(11.0, MUTED)
             },
         );
+        draw_gear(graphics, scene);
         solid(SEPARATOR, |brush| {
             GdipFillRectangle(
                 graphics,
@@ -904,7 +903,119 @@ unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_
             Tab::Shelf => draw_shelf(graphics, font, scene),
             Tab::Remote => draw_remote(graphics, font, scene),
             Tab::Focus => draw_focus(graphics, font, scene),
+            Tab::Settings => draw_settings(graphics, font, scene),
         }
+    }
+}
+
+unsafe fn draw_gear(graphics: *mut GpGraphics, scene: &Scene<'_>) {
+    let active = scene.tab == Tab::Settings;
+    let hot = hovered(scene, GEAR);
+    let center = GEAR.X + GEAR.Width * 0.5;
+    let middle = GEAR.Y + GEAR.Height * 0.5;
+    let points: [PointF; 32] = std::array::from_fn(|index| {
+        let angle = index as f32 * std::f32::consts::TAU / 32.0;
+        let radius = if (index + 1) % 4 < 2 { 6.7 } else { 5.1 };
+        PointF {
+            X: center + radius * angle.cos(),
+            Y: middle + radius * angle.sin(),
+        }
+    });
+    unsafe {
+        if active || hot {
+            rounded(graphics, GEAR, 6.0, if hot { HOVER } else { BUTTON });
+        }
+        let mut pen = null_mut();
+        if GdipCreatePen1(
+            if active || hot { TEXT } else { MUTED },
+            1.15,
+            UnitPixel,
+            &mut pen,
+        ) == Ok
+        {
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawPolygon(graphics, pen, points.as_ptr(), points.len() as i32);
+            GdipDrawEllipse(graphics, pen, center - 2.2, middle - 2.2, 4.4, 4.4);
+            GdipDeletePen(pen);
+        }
+    }
+}
+
+unsafe fn draw_settings(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+    let enabled = [
+        scene.settings.autostart,
+        scene.settings.live_emotions,
+        scene.settings.hide_to_tongue,
+    ];
+    unsafe {
+        font.draw(
+            graphics,
+            "Настройки",
+            rect(LEFT, 42.0, 240.0, 18.0),
+            Style::heading(14.0, TEXT),
+        );
+        for (index, (_, title)) in SETTING_TOGGLES.into_iter().enumerate() {
+            let row = setting_row(index);
+            let on = enabled[index];
+            if hovered(scene, row) {
+                rounded(graphics, row, 6.0, HOVER);
+            }
+            label(
+                graphics,
+                font,
+                title,
+                rect(row.X + 5.0, row.Y, 218.0, row.Height),
+                12.0,
+                TEXT,
+            );
+            let x = row.X + row.Width - 36.0;
+            let y = row.Y + 5.0;
+            rounded(
+                graphics,
+                rect(x, y, 30.0, 15.0),
+                7.5,
+                if on { TEXT } else { BUTTON },
+            );
+            oval(
+                graphics,
+                rect(x + if on { 17.0 } else { 2.0 }, y + 2.0, 11.0, 11.0),
+                if on { PANEL } else { MUTED },
+            );
+        }
+        text_control(
+            graphics,
+            font,
+            "Вернуть в центр",
+            CENTER_SETTING,
+            TEXT,
+            hovered(scene, CENTER_SETTING),
+        );
+        text_control(
+            graphics,
+            font,
+            "Закрыть приложение",
+            EXIT_SETTING,
+            TEXT,
+            hovered(scene, EXIT_SETTING),
+        );
+        if let Some(error) = scene.settings_error {
+            label(
+                graphics,
+                font,
+                error,
+                rect(RIGHT, 125.0, 228.0, 16.0),
+                11.0,
+                TEXT,
+            );
+        }
+        label(
+            graphics,
+            font,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            rect(RIGHT + 174.0, 142.0, 54.0, 16.0),
+            11.0,
+            MUTED,
+        );
     }
 }
 

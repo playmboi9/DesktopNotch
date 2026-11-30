@@ -1,8 +1,4 @@
-use std::{
-    env, fs,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use crate::paint::WIDTH;
 
@@ -97,22 +93,7 @@ pub struct Position {
 }
 
 impl Position {
-    pub fn new(width: f32) -> Self {
-        let saved = config_path()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|json| {
-                let (key, value) = json
-                    .trim()
-                    .strip_prefix('{')?
-                    .strip_suffix('}')?
-                    .split_once(':')?;
-                if key.trim() != "\"x\"" {
-                    return None;
-                }
-                value.trim().parse::<f32>().ok()
-            })
-            .filter(|x| (0.0..=1.0).contains(x))
-            .unwrap_or(0.5);
+    pub fn new(width: f32, saved: f32) -> Self {
         let mut position = Self {
             center: 0.0,
             guides: 0.0,
@@ -213,15 +194,16 @@ impl Position {
             return !hold.moved_vertically && hold.began.elapsed() <= Duration::from_millis(500);
         }
         self.saved = self.target / self.width;
-        if let Some(path) = config_path() {
-            let _ = (|| -> std::io::Result<()> {
-                fs::create_dir_all(path.parent().expect("config directory"))?;
-                let pending = path.with_extension("tmp");
-                fs::write(&pending, format!("{{\"x\":{}}}\n", self.saved))?;
-                fs::rename(pending, path)
-            })();
-        }
         false
+    }
+
+    pub fn saved(&self) -> f32 {
+        self.saved
+    }
+
+    pub fn restore(&mut self, saved: f32) {
+        self.saved = saved;
+        self.cancel();
     }
 
     pub fn cancel(&mut self) {
@@ -267,12 +249,4 @@ impl Position {
         }
         self.guides = crate::approach(self.guides, crate::unit(self.alt), dt);
     }
-}
-
-fn config_path() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(env::var_os("LOCALAPPDATA")?)
-            .join("DesktopNotch")
-            .join("position.json"),
-    )
 }

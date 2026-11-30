@@ -1,8 +1,4 @@
-use std::{
-    env, fs, io,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Eyes {
@@ -30,7 +26,7 @@ impl Eyes {
 
     pub fn center(opening: f32, idle: f32) -> f32 {
         let compact = crate::paint::WIDTH * 0.5 + 69.0 * idle;
-        compact + (535.0 - compact) * opening
+        compact + (521.0 - compact) * opening
     }
 }
 
@@ -76,22 +72,7 @@ pub struct Mascot {
 }
 
 impl Mascot {
-    pub fn new() -> Self {
-        let enabled = config_path()
-            .ok()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|json| {
-                let (key, value) = json
-                    .trim()
-                    .strip_prefix('{')?
-                    .strip_suffix('}')?
-                    .split_once(':')?;
-                if key.trim() != "\"enabled\"" {
-                    return None;
-                }
-                value.trim().parse::<bool>().ok()
-            })
-            .unwrap_or(true);
+    pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
             eyes: Eyes::REST,
@@ -101,21 +82,6 @@ impl Mascot {
             blink_started: None,
             blink_interval: 0,
         }
-    }
-
-    pub fn toggle(&mut self) -> io::Result<()> {
-        let path = config_path()?;
-        fs::create_dir_all(path.parent().expect("mascot config directory"))?;
-        let pending = path.with_extension("tmp");
-        let enabled = !self.enabled;
-        fs::write(&pending, format!("{{\"enabled\":{enabled}}}\n"))?;
-        fs::rename(pending, path)?;
-        self.enabled = enabled;
-        self.eyes = Eyes::REST;
-        self.reaction = None;
-        self.blink_started = None;
-        self.blink_due = Instant::now() + Duration::from_millis(4700);
-        Ok(())
     }
 
     pub fn react(&mut self, reaction: Reaction) {
@@ -257,10 +223,4 @@ impl Mascot {
         }
         pulsing || self.blink_started.is_some() || self.eyes != eyes
     }
-}
-
-fn config_path() -> io::Result<PathBuf> {
-    let root = env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA"))?;
-    Ok(PathBuf::from(root).join("DesktopNotch").join("mascot.json"))
 }

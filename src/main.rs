@@ -1,6 +1,9 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The Windows executable uses this exact casing.
+#![allow(non_snake_case)]
 
 mod audio;
+mod config;
 mod controls;
 mod display;
 mod focus;
@@ -15,9 +18,9 @@ mod typeface;
 use mascot::{Eyes, Mascot, Reaction};
 use paint::{
     BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, FocusView, Image, Notch, OPEN_HEIGHT,
-    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Surface, TOP_OVERDRAW, Tab, Tile, WIDTH,
-    focus_action, history_at, media_at, mute_at, output_at, output_row_at, preset_at,
-    shelf_clear_at, tab_at, tile_at, toggle_at, volume_track,
+    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Setting, Surface, TOP_OVERDRAW, Tab, Tile,
+    WIDTH, focus_action, gear_at, history_at, media_at, mute_at, output_at, output_row_at,
+    preset_at, setting_at, shelf_clear_at, tab_at, tile_at, toggle_at, volume_track,
 };
 use std::{
     cell::RefCell,
@@ -60,6 +63,7 @@ use windows_sys::{
 
 const CLASS: *const u16 = w!("PersonalIslandWindow");
 const NAME: *const u16 = w!("Островок");
+const APP_ICON: *const u16 = 1_usize as *const u16;
 const TRAY: u32 = WM_APP + 1;
 const SHOW_ISLAND: u32 = WM_APP + 2;
 const STATUS: usize = 1;
@@ -114,6 +118,9 @@ thread_local! {
 
 struct Island {
     surface: Surface,
+    config: config::Config,
+    settings_error: Option<&'static str>,
+    previous_tab: Tab,
     monitor: RECT,
     origin: POINT,
     scale: f32,
@@ -196,13 +203,27 @@ impl Island {
         let (surface, monitor, origin, scale) = unsafe { placement(hwnd) }?;
         let mut foreground = foreground::Foreground::default();
         let active = foreground.read(hwnd, &monitor);
+        let config = config::Config::load();
+        let settings_error = if (config.autostart || controls::autostart())
+            && !controls::set_autostart(config.autostart)
+        {
+            Some("Не удалось обновить автозапуск")
+        } else {
+            None
+        };
         let mut island = Self {
             surface,
+            config,
+            settings_error,
+            previous_tab: Tab::Media,
             monitor,
             origin,
             scale,
-            position: position::Position::new((monitor.right - monitor.left) as f32 / scale),
-            mascot: Mascot::new(),
+            position: position::Position::new(
+                (monitor.right - monitor.left) as f32 / scale,
+                config.x,
+            ),
+            mascot: Mascot::new(config.live_emotions),
             file_near: false,
             foreground,
             game_hidden: active.game,
@@ -274,7 +295,7 @@ impl Island {
             frame_pending: false,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         };
-        island.thin = unit(island.covered);
+        island.thin = unit(island.covered && island.config.hide_to_tongue);
         island.thin_target = island.thin;
         unsafe {
             island.refresh_status();
@@ -482,6 +503,8 @@ impl Island {
                         running: self.timer.running(),
                         remaining_fraction: self.timer.remaining_fraction(),
                     },
+                    settings: self.config,
+                    settings_error: self.settings_error,
                     history: &history,
                     history_copied: self.history_copied.is_some(),
                     pointer: self.pointer,
@@ -635,7 +658,7 @@ impl Island {
             return true;
         }
         if wanted {
-            self.thin = unit(self.covered);
+            self.thin = unit(self.covered && self.config.hide_to_tongue);
             self.thin_target = self.thin;
             if !unsafe { self.draw(hwnd) } {
                 return false;
@@ -779,8 +802,14 @@ impl Island {
         }
         self.target = target;
         self.file_near = file_near;
-        self.thin_target =
-            unit(self.covered && !open && !over_compact && !file_near && !self.position.held());
+        self.thin_target = unit(
+            self.config.hide_to_tongue
+                && self.covered
+                && !open
+                && !over_compact
+                && !file_near
+                && !self.position.held(),
+        );
         unsafe {
             self.sync_equalizer(hwnd);
         }
@@ -1099,13 +1128,15 @@ impl Island {
 
     unsafe fn click(&mut self, hwnd: HWND, pointer: f32, x: f32, y: f32) {
         let expanded = self.opening >= 0.96 && self.thin == 0.0;
-        if let Some(tab) = expanded.then(|| tab_at(x, y)).flatten() {
-            if self.tab != tab && tab == Tab::Remote {
-                self.refresh_remote();
-            } else if self.tab != tab && tab == Tab::Media {
-                self.refresh_output();
+        if expanded && gear_at(x, y) {
+            if self.tab == Tab::Settings {
+                self.select_tab(self.previous_tab);
+            } else {
+                self.previous_tab = self.tab;
+                self.tab = Tab::Settings;
             }
-            self.tab = tab;
+        } else if let Some(tab) = expanded.then(|| tab_at(x, y)).flatten() {
+            self.select_tab(tab);
         } else if y < 35.0 {
             self.position.begin(pointer, y);
             unsafe { SetCapture(hwnd) };
@@ -1121,11 +1152,66 @@ impl Island {
                     self.click_remote(hwnd, x, y);
                 },
                 Tab::Focus => self.click_focus(x, y),
+                Tab::Settings => {
+                    if let Some(setting) = setting_at(x, y) {
+                        unsafe { self.change_setting(hwnd, setting) };
+                    }
+                }
             }
         }
         unsafe {
             self.aim(hwnd);
             self.draw(hwnd);
+        }
+    }
+
+    fn select_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            if tab == Tab::Remote {
+                self.refresh_remote();
+            } else if tab == Tab::Media {
+                self.refresh_output();
+            }
+            self.tab = tab;
+        }
+    }
+
+    fn persist_config(&mut self, next: config::Config) -> bool {
+        if next.save().is_err() {
+            self.settings_error = Some("Не удалось сохранить настройки");
+            return false;
+        }
+        self.config = next;
+        self.settings_error = None;
+        true
+    }
+
+    unsafe fn change_setting(&mut self, hwnd: HWND, setting: Setting) {
+        let mut next = self.config;
+        match setting {
+            Setting::Autostart => {
+                next.autostart = !next.autostart;
+                if !controls::set_autostart(next.autostart) {
+                    self.settings_error = Some("Не удалось изменить автозапуск");
+                    return;
+                }
+            }
+            Setting::Mascot => next.live_emotions = !next.live_emotions,
+            Setting::Tongue => next.hide_to_tongue = !next.hide_to_tongue,
+            Setting::Center => next.x = 0.5,
+            Setting::Exit => {
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                return;
+            }
+        }
+        if self.persist_config(next) {
+            match setting {
+                Setting::Mascot => self.mascot = Mascot::new(next.live_emotions),
+                Setting::Center => self.position.restore(next.x),
+                _ => {}
+            }
+        } else if setting == Setting::Autostart {
+            let _ = controls::set_autostart(self.config.autostart);
         }
     }
 
@@ -1280,6 +1366,14 @@ impl Island {
                 self.expanded = !self.expanded;
                 self.dismiss_on_leave = self.expanded;
                 self.far_since = None;
+            } else if self.position.saved() != self.config.x {
+                let next = config::Config {
+                    x: self.position.saved(),
+                    ..self.config
+                };
+                if !self.persist_config(next) {
+                    self.position.restore(self.config.x);
+                }
             }
         }
         if let Some(press) = self.press.take() {
@@ -1530,9 +1624,23 @@ unsafe fn placement(hwnd: HWND) -> Option<(Surface, RECT, POINT, f32)> {
     }
 }
 
+unsafe fn small_app_icon(instance: HINSTANCE) -> HICON {
+    unsafe {
+        LoadImageW(
+            instance,
+            APP_ICON,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+        .cast()
+    }
+}
+
 unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
     let icon = if action == NIM_ADD {
-        paint::tray_icon()
+        unsafe { small_app_icon(GetModuleHandleW(null())) }
     } else {
         null_mut()
     };
@@ -1542,23 +1650,13 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: if icon.is_null() {
-            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
-        } else {
-            icon
-        },
+        hIcon: icon,
         ..Default::default()
     };
-    for (slot, unit) in info.szTip.iter_mut().zip("Островок".encode_utf16()) {
+    for (slot, unit) in info.szTip.iter_mut().zip("DesktopNotch".encode_utf16()) {
         *slot = unit;
     }
-    unsafe {
-        let result = Shell_NotifyIconW(action, &info) != 0;
-        if !icon.is_null() {
-            DestroyIcon(icon);
-        }
-        result
-    }
+    unsafe { Shell_NotifyIconW(action, &info) != 0 }
 }
 
 unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
@@ -1576,7 +1674,7 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
         AppendMenuW(
             menu,
             MF_STRING
-                | if controls::autostart() {
+                | if app.config.autostart {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -1587,7 +1685,7 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
         AppendMenuW(
             menu,
             MF_STRING
-                | if app.mascot.enabled {
+                | if app.config.live_emotions {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -1618,25 +1716,16 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
             2 => {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
-            3 => {
-                if !controls::set_autostart(!controls::autostart()) {
-                    MessageBoxW(
-                        hwnd,
-                        w!("Не удалось изменить автозапуск."),
-                        NAME,
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
-            }
-            4 => {
-                if app.mascot.toggle().is_err() {
-                    MessageBoxW(
-                        hwnd,
-                        w!("Не удалось сохранить настройку эмоций."),
-                        NAME,
-                        MB_OK | MB_ICONERROR,
-                    );
-                } else if app.visible {
+            3 | 4 => {
+                app.change_setting(
+                    hwnd,
+                    if command == 3 {
+                        Setting::Autostart
+                    } else {
+                        Setting::Mascot
+                    },
+                );
+                if app.visible {
                     app.aim(hwnd);
                     app.draw(hwnd);
                 }
@@ -1988,6 +2077,7 @@ unsafe fn run() -> bool {
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: LoadIconW(instance, APP_ICON),
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
@@ -2010,6 +2100,12 @@ unsafe fn run() -> bool {
         if hwnd.is_null() {
             return false;
         }
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            small_app_icon(instance) as LPARAM,
+        );
         let Some(mut app) = Island::new(hwnd) else {
             DestroyWindow(hwnd);
             return false;
