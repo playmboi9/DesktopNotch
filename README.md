@@ -1,6 +1,12 @@
 # DesktopNotch
 
-Островок в верхней части экрана для Windows 11 (x64). Он позволяет переключить трек, скопировать скриншот или запустить таймер, не отвлекаясь от текущего окна.
+**Островок для Windows 11 (x64)** — компактная панель у верхней кромки экрана. Управляйте музыкой, держите скриншоты под рукой и запускайте таймер, не переключаясь между окнами.
+
+<p align="center">
+  <img src="assets/demo.gif" width="674" alt="Демонстрация работы островка DesktopNotch">
+</p>
+
+[**Скачать для Windows**](https://github.com/zhukockijmaxim9/DesktopNotch/releases)
 
 ## Что умеет островок
 
@@ -20,6 +26,6 @@
 > [!WARNING]
 > При первом запуске Windows может показать синее окно **«Система Windows защитила ваш компьютер»**. Microsoft Defender SmartScreen может предупредить о запуске файла без цифровой подписи. Продолжайте только если скачали файл из официальных Releases DesktopNotch и доверяете источнику. Нажмите **«Подробнее» → «Выполнить в любом случае»**, если эта кнопка доступна. [О SmartScreen на сайте Microsoft](https://learn.microsoft.com/ru-ru/windows/apps/package-and-deploy/smartscreen-reputation)
 
-<!-- Здесь можно добавить скриншот островка или короткую демонстрацию. -->
+## Лицензия
 
-Проект распространяется по [лицензии MIT](LICENSE). Шрифт Inter распространяется по [SIL Open Font License](assets/Inter-OFL.txt).
+DesktopNotch распространяется по [лицензии MIT](LICENSE), а встроенный шрифт Inter — по [SIL Open Font License](assets/Inter-OFL.txt).
