@@ -13,6 +13,11 @@ use windows::{
     Storage::Streams::DataReader,
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
+use windows_sys::Win32::{
+    Foundation::FILETIME, System::SystemInformation::GetSystemTimeAsFileTime,
+};
+
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -27,7 +32,53 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    pub timeline: Option<Timeline>,
     pub cover: Option<std::sync::Arc<[u8]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Timeline {
+    pub duration: i64,
+    position: i64,
+    updated_at: i64,
+    rate_per_mille: i64,
+}
+
+impl Timeline {
+    fn read(session: &Session, rate: f64) -> Option<Self> {
+        let properties = session.GetTimelineProperties().ok()?;
+        let start = properties.StartTime().ok()?.Duration;
+        let duration = properties.EndTime().ok()?.Duration.checked_sub(start)?;
+        if duration <= 0 {
+            return None;
+        }
+        let position = properties
+            .Position()
+            .ok()?
+            .Duration
+            .saturating_sub(start)
+            .clamp(0, duration);
+        Some(Self {
+            duration,
+            position,
+            updated_at: properties
+                .LastUpdatedTime()
+                .map_or(0, |time| time.UniversalTime),
+            rate_per_mille: (rate * 1000.0).round() as i64,
+        })
+    }
+
+    pub fn elapsed(self, playing: bool) -> i64 {
+        if !playing || self.updated_at <= 0 {
+            return self.position;
+        }
+        let mut now = FILETIME::default();
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        let now = ((i64::from(now.dwHighDateTime)) << 32) | i64::from(now.dwLowDateTime);
+        let since_update = now.saturating_sub(self.updated_at).max(0);
+        let advance = since_update.saturating_mul(self.rate_per_mille) / 1000;
+        self.position.saturating_add(advance).min(self.duration)
+    }
 }
 
 pub struct Feed {
@@ -73,7 +124,16 @@ fn watch(input: Receiver<Command>, output: Sender<Option<Track>>) {
             let _ = operation.and_then(|result| result.join());
         }
         let next = current.and_then(|session| {
-            let playing = is_playing(&session);
+            let playback = session.GetPlaybackInfo().ok();
+            let playing = playback
+                .as_ref()
+                .and_then(|info| info.PlaybackStatus().ok())
+                == Some(Playback::Playing);
+            let rate = playback
+                .and_then(|info| info.PlaybackRate().ok())
+                .and_then(|rate| rate.Value().ok())
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .unwrap_or(1.0);
             let source = session.SourceAppUserModelId().ok()?.to_string();
             let properties = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
             let title = properties
@@ -98,6 +158,7 @@ fn watch(input: Receiver<Command>, output: Sender<Option<Track>>) {
                 title,
                 artist,
                 playing,
+                timeline: Timeline::read(&session, rate),
                 cover,
             })
         });

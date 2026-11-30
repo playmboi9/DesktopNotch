@@ -5,7 +5,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{GlobalFree, HWND},
+        Foundation::{GlobalFree, HGLOBAL, HWND},
         System::{
             DataExchange::*,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
@@ -87,6 +87,10 @@ impl Timer {
             self.shown_seconds % 60
         )
     }
+
+    pub fn remaining_fraction(&self) -> f32 {
+        self.shown_seconds as f32 / (f32::from(PRESETS[self.preset]) * 60.0)
+    }
 }
 
 pub struct Entry {
@@ -165,20 +169,29 @@ pub unsafe fn read(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub unsafe fn copy(hwnd: HWND, text: &str) -> bool {
+pub fn text_memory(text: &str) -> Option<HGLOBAL> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
         if memory.is_null() {
-            return false;
+            return None;
         }
         let address = GlobalLock(memory);
         if address.is_null() {
             GlobalFree(memory);
-            return false;
+            return None;
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), address.cast::<u16>(), wide.len());
         GlobalUnlock(memory);
+        Some(memory)
+    }
+}
+
+pub unsafe fn copy(hwnd: HWND, text: &str) -> bool {
+    let Some(memory) = text_memory(text) else {
+        return false;
+    };
+    unsafe {
         let copied = if OpenClipboard(hwnd) != 0 {
             let result =
                 EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null();

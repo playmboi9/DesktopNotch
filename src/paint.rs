@@ -1,11 +1,15 @@
-use crate::typeface::{Style, Typeface};
+use crate::{
+    mascot::Eyes,
+    typeface::{Style, Typeface},
+};
 use std::{
     cell::Cell,
+    hash::{DefaultHasher, Hasher},
     mem::size_of,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, SIZE},
+    Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::{Gdi::*, GdiPlus::*},
     UI::WindowsAndMessaging::{
         CreateIconIndirect, HICON, ICONINFO, ULW_ALPHA, ULW_EX_NORESIZE, UPDATELAYEREDWINDOWINFO,
@@ -14,67 +18,119 @@ use windows_sys::Win32::{
 };
 
 pub const WIDTH: f32 = 580.0;
-const HEIGHT: f32 = 174.0;
-const HUB_HEIGHT: f32 = 165.0;
+pub const OUTPUT_ROWS: usize = 6;
+pub const OUTPUT_ROW_HEIGHT: f32 = 26.0;
+const OUTPUT_LIST_Y: f32 = 159.0;
+const HEIGHT: f32 = 174.0 + OUTPUT_ROWS as f32 * OUTPUT_ROW_HEIGHT;
+pub const OPEN_HEIGHT: f32 = 165.0;
 pub const TOP_OVERDRAW: i32 = 2;
-const LEFT: f32 = 26.0;
-const RIGHT: f32 = 268.0;
-const LEFT_WIDTH: f32 = 228.0;
-const RIGHT_WIDTH: f32 = 286.0;
-const BODY_Y: f32 = 39.0;
-const BODY_HEIGHT: f32 = 110.0;
-pub const SHELF_CLEAR_X: f32 = 490.0;
-pub const CONTROL_TRACK_X: f32 = 281.0;
-pub const CONTROL_TRACK_WIDTH: f32 = 260.0;
-pub const BRIGHTNESS_Y: f32 = 105.0;
+const LEFT: f32 = 28.0;
+const RIGHT: f32 = 320.0;
+const RULE_X: f32 = RIGHT - 12.0;
+pub const CONTROL_TRACK_X: f32 = RIGHT;
+pub const CONTROL_TRACK_WIDTH: f32 = 228.0;
+pub const BRIGHTNESS_Y: f32 = 106.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
-    Hub,
+    Media,
+    Shelf,
     Remote,
     Focus,
 }
 
-pub fn tab_at(x: f32, y: f32) -> Option<Tab> {
-    if !(7.0..=31.0).contains(&y) {
-        return None;
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Media, "Медиа"),
+    (Tab::Shelf, "Полка"),
+    (Tab::Remote, "Пульт"),
+    (Tab::Focus, "Фокус"),
+];
+
+impl Tab {
+    pub fn slot(self) -> f32 {
+        self as u8 as f32
     }
-    [Tab::Hub, Tab::Remote, Tab::Focus]
-        .into_iter()
-        .enumerate()
-        .find_map(|(index, tab)| {
-            ((LEFT + 3.0 + index as f32 * 59.0..=LEFT + 61.0 + index as f32 * 59.0).contains(&x))
-                .then_some(tab)
-        })
 }
 
-pub fn volume_track(tab: Tab, playback: f32) -> (f32, f32, f32) {
+fn tab_rect(slot: f32) -> RectF {
+    rect(LEFT + 3.0 + slot * 70.0, 7.0, 68.0, 24.0)
+}
+
+pub fn tab_at(x: f32, y: f32) -> Option<Tab> {
+    TABS.into_iter()
+        .find_map(|(tab, _)| contains(tab_rect(tab.slot()), x, y).then_some(tab))
+}
+
+pub fn volume_track(tab: Tab) -> (f32, f32, f32) {
     match tab {
         Tab::Remote => (CONTROL_TRACK_X, CONTROL_TRACK_WIDTH, 71.0),
-        _ => (56.0, 184.0, 93.0 + 41.0 * playback),
+        _ => (354.0, 194.0, 86.0),
     }
 }
 
-pub fn media_at(x: f32, y: f32, playing: bool) -> Option<crate::media::Command> {
+fn transport_rect(index: usize) -> RectF {
+    rect(94.0 + index as f32 * 34.0, 96.0, 30.0, 26.0)
+}
+
+pub fn media_at(x: f32, y: f32) -> Option<crate::media::Command> {
     use crate::media::Command::*;
-    if playing && (84.0..=110.0).contains(&y) {
-        [(111.0, Previous), (153.0, Toggle), (195.0, Next)]
-            .into_iter()
-            .find_map(|(center, action)| ((x - center).abs() <= 15.0).then_some(action))
-    } else if !playing && (47.0..=74.0).contains(&y) && (212.0..=243.0).contains(&x) {
-        Some(Toggle)
-    } else {
-        None
-    }
+    [Previous, Toggle, Next]
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, action)| contains(transport_rect(index), x, y).then_some(action))
+}
+
+const MUTE_RECT: RectF = RectF {
+    X: RIGHT,
+    Y: 73.0,
+    Width: 27.0,
+    Height: 26.0,
+};
+const OUTPUT_RECT: RectF = RectF {
+    X: RIGHT,
+    Y: 105.0,
+    Width: 228.0,
+    Height: 27.0,
+};
+const CLEAR_RECT: RectF = RectF {
+    X: 222.0,
+    Y: 45.0,
+    Width: 74.0,
+    Height: 18.0,
+};
+
+pub fn mute_at(x: f32, y: f32) -> bool {
+    contains(MUTE_RECT, x, y)
+}
+
+pub fn output_at(x: f32, y: f32) -> bool {
+    contains(OUTPUT_RECT, x, y)
+}
+
+fn output_row(index: usize) -> RectF {
+    rect(
+        LEFT,
+        OUTPUT_LIST_Y + index as f32 * OUTPUT_ROW_HEIGHT,
+        520.0,
+        OUTPUT_ROW_HEIGHT,
+    )
+}
+
+pub fn output_row_at(x: f32, y: f32, rows: usize) -> Option<usize> {
+    (0..rows).find(|&index| contains(output_row(index), x, y))
+}
+
+pub fn shelf_clear_at(x: f32, y: f32) -> bool {
+    contains(CLEAR_RECT, x, y)
 }
 
 fn toggle_rect(index: usize) -> RectF {
     rect(
-        LEFT + (index % 2) as f32 * 117.0,
-        BODY_Y + (index / 2) as f32 * 57.0,
-        111.0,
-        52.0,
+        LEFT + (index % 2) as f32 * 136.0,
+        49.0 + (index / 2) as f32 * 45.0,
+        132.0,
+        37.0,
     )
 }
 pub fn toggle_at(x: f32, y: f32) -> Option<usize> {
@@ -82,16 +138,29 @@ pub fn toggle_at(x: f32, y: f32) -> Option<usize> {
 }
 
 fn preset_rect(index: usize) -> RectF {
-    rect(36.0 + index as f32 * 52.0, 83.0, 46.0, 23.0)
+    rect(RIGHT + index as f32 * 53.0, 52.0, 43.0, 25.0)
 }
 pub fn preset_at(x: f32, y: f32) -> Option<usize> {
     (0..3).find(|&index| contains(preset_rect(index), x, y))
 }
 
+const START_RECT: RectF = RectF {
+    X: RIGHT,
+    Y: 93.0,
+    Width: 119.0,
+    Height: 29.0,
+};
+const RESET_RECT: RectF = RectF {
+    X: 456.0,
+    Y: 93.0,
+    Width: 79.0,
+    Height: 29.0,
+};
+
 pub fn focus_action(x: f32, y: f32) -> Option<bool> {
-    if contains(rect(36.0, 115.0, 106.0, 25.0), x, y) {
+    if contains(START_RECT, x, y) {
         Some(true)
-    } else if contains(rect(149.0, 115.0, 91.0, 25.0), x, y) {
+    } else if contains(RESET_RECT, x, y) {
         Some(false)
     } else {
         None
@@ -99,12 +168,7 @@ pub fn focus_action(x: f32, y: f32) -> Option<bool> {
 }
 
 fn history_rect(index: usize) -> RectF {
-    rect(
-        RIGHT + 8.0,
-        60.0 + index as f32 * 20.5,
-        RIGHT_WIDTH - 16.0,
-        18.0,
-    )
+    rect(RIGHT, 65.0 + index as f32 * 20.0, 228.0, 18.0)
 }
 pub fn history_at(x: f32, y: f32, count: usize) -> Option<usize> {
     (0..count).find(|&index| contains(history_rect(index), x, y))
@@ -115,12 +179,19 @@ fn contains(bounds: RectF, x: f32, y: f32) -> bool {
         && (bounds.Y..=bounds.Y + bounds.Height).contains(&y)
 }
 
-const TEXT: u32 = 0xfff4f4f6;
-const MUTED: u32 = 0xff8e929b;
-const ACCENT: u32 = 0xffb9a7f7;
-const PANEL: u32 = 0xff050507;
-const EDGE: u32 = 0x14ffffff;
-const TRACK: u32 = 0xff2b2832;
+fn hovered(scene: &Scene<'_>, area: RectF) -> bool {
+    scene.pointer.is_some_and(|(x, y)| contains(area, x, y))
+}
+
+const TEXT: u32 = 0xffffffff;
+const MUTED: u32 = 0xff71717a;
+const INACTIVE_TAB: u32 = 0xff63636b;
+const PANEL: u32 = 0xff000000;
+const BUTTON: u32 = 0xff18181b;
+const HOVER: u32 = 0xff27272a;
+const SEPARATOR: u32 = 0x14ffffff;
+const ACTIVE_DOT: u32 = 0xffff784f;
+const MIC_MUTED_DOT: u32 = 0xffdc2626;
 
 pub fn tray_icon() -> HICON {
     unsafe {
@@ -156,12 +227,12 @@ pub fn tray_icon() -> HICON {
                     _ => 6,
                 };
                 for x in margin..32 - margin {
-                    buffer[y * 32 + x] = 0xffa78bfa;
+                    buffer[y * 32 + x] = TEXT;
                 }
             }
             for y in 13..20 {
                 for x in 11..21 {
-                    buffer[y * 32 + x] = 0xff211831;
+                    buffer[y * 32 + x] = PANEL;
                 }
             }
             CreateIconIndirect(&ICONINFO {
@@ -205,19 +276,25 @@ pub struct FocusView<'a> {
     pub timer: &'a str,
     pub preset: usize,
     pub running: bool,
-    pub history: &'a [&'a str],
-    pub copied: bool,
+    pub remaining_fraction: f32,
 }
 
 pub struct Scene<'a> {
     pub tab: Tab,
     pub remote: RemoteView,
     pub focus: FocusView<'a>,
+    pub history: &'a [&'a str],
+    pub history_copied: bool,
+    pub pointer: Option<(f32, f32)>,
     pub volume_feedback: Option<f32>,
     pub time: &'a str,
     pub date: &'a str,
     pub battery: Option<(u8, bool)>,
     pub audio: Option<(f32, bool)>,
+    pub output: &'a crate::audio::Output,
+    pub output_error: bool,
+    pub output_offset: usize,
+    pub output_rows: usize,
     pub track: Option<&'a crate::media::Track>,
     pub cover: Option<&'a Image>,
     pub toast: Option<Option<&'a Image>>,
@@ -228,26 +305,45 @@ pub struct Scene<'a> {
     pub copied: bool,
     pub opening: f32,
     pub idle_level: f32,
-    pub playback_level: f32,
     pub phase: f32,
+    pub notch: Notch,
+    pub anchors: [f32; 3],
+    pub guides: f32,
+    pub eyes: Option<Eyes>,
 }
 
-pub fn dimensions(opening: f32, idle: f32) -> (f32, f32) {
-    let idle_width = 140.0 + 80.0 * idle;
-    let idle_height = 28.0 + 4.0 * idle;
+#[derive(Clone, Copy)]
+pub struct Notch {
+    pub center: f32,
+    pub stretch: f32,
+    pub thin: f32,
+    pub scale: f32,
+    pub extra_height: f32,
+}
 
-    (
-        idle_width + (WIDTH - idle_width) * opening,
-        idle_height + (HUB_HEIGHT - idle_height) * opening,
-    )
+impl Notch {
+    pub fn dimensions(self, opening: f32, idle: f32) -> (f32, f32) {
+        let idle_width = 140.0 + 80.0 * idle;
+        let idle_height = 28.0 + 4.0 * idle;
+        let width = idle_width + (WIDTH - idle_width) * opening;
+        let height = idle_height + (OPEN_HEIGHT + self.extra_height - idle_height) * opening;
+        (
+            width + (110.0 - width) * self.thin,
+            height + (4.5 / self.scale - height) * self.thin,
+        )
+    }
+
+    pub fn local_x(self, x: f32) -> f32 {
+        (x - self.center) / self.stretch + WIDTH * 0.5
+    }
 }
 
 fn tile_rect(index: usize) -> RectF {
     rect(
-        275.0 + (index % 2) as f32 * 138.0,
-        63.0 + (index / 2) as f32 * 26.0,
+        LEFT + (index % 2) as f32 * 136.0,
+        65.0 + (index / 2) as f32 * 25.0,
         132.0,
-        23.0,
+        22.0,
     )
 }
 
@@ -267,16 +363,14 @@ pub struct Surface {
     scale: f32,
     size: SIZE,
     initialized_at: Cell<Option<(i32, i32)>>,
+    previous_damage: Cell<Option<RECT>>,
     typeface: Typeface,
 }
 
 impl Surface {
-    pub unsafe fn new(scale: f32) -> Option<Self> {
+    pub unsafe fn new(scale: f32, width: i32) -> Option<Self> {
         let typeface = unsafe { Typeface::new(scale)? };
-        let (width, height) = (
-            (WIDTH * scale).ceil() as i32,
-            (HEIGHT * scale).ceil() as i32 + TOP_OVERDRAW,
-        );
+        let height = (HEIGHT * scale).ceil() as i32 + TOP_OVERDRAW;
         let mut surface = Self {
             dc: unsafe { CreateCompatibleDC(null_mut()) },
             dib: null_mut(),
@@ -289,6 +383,7 @@ impl Surface {
                 cy: height,
             },
             initialized_at: Cell::new(None),
+            previous_damage: Cell::new(None),
             typeface,
         };
         if surface.dc.is_null() {
@@ -331,8 +426,40 @@ impl Surface {
     }
 
     pub unsafe fn draw(&self, hwnd: HWND, origin: POINT, scene: Scene<'_>) -> bool {
-        let (width, height) = dimensions(scene.opening, scene.idle_level);
+        let (width, height) = scene.notch.dimensions(scene.opening, scene.idle_level);
         let left = (WIDTH - width) * 0.5;
+        let half = width * scene.notch.stretch * 0.5;
+        let mut damage = RECT {
+            left: ((scene.notch.center - half) * self.scale).floor() as i32 - 2,
+            right: ((scene.notch.center + half) * self.scale).ceil() as i32 + 2,
+            top: 0,
+            bottom: (height * self.scale).ceil() as i32 + TOP_OVERDRAW + 2,
+        };
+        if scene.guides > 0.0 {
+            damage.left = damage
+                .left
+                .min(((scene.anchors[0] - 6.0) * self.scale).floor() as i32);
+            damage.right = damage
+                .right
+                .max(((scene.anchors[2] + 6.0) * self.scale).ceil() as i32);
+            damage.bottom = damage
+                .bottom
+                .max((15.0 * self.scale).ceil() as i32 + TOP_OVERDRAW);
+        }
+        damage.left = damage.left.max(0);
+        damage.right = damage.right.min(self.size.cx);
+        damage.bottom = damage.bottom.min(self.size.cy);
+        // Include the previous silhouette so its old pixels become transparent in DWM.
+        let dirty = if let Some(previous) = self.previous_damage.get() {
+            RECT {
+                left: previous.left.min(damage.left),
+                right: previous.right.max(damage.right),
+                top: 0,
+                bottom: previous.bottom.max(damage.bottom),
+            }
+        } else {
+            damage
+        };
         let source = POINT::default();
         let moved = self.initialized_at.get() != Some((origin.x, origin.y));
         let position = if moved {
@@ -345,10 +472,35 @@ impl Surface {
             if GdipGetImageGraphicsContext(self.bitmap.cast(), &mut graphics) != Ok {
                 return false;
             }
-            GdipGraphicsClear(graphics, 0);
             GdipSetPageUnit(graphics, UnitPixel);
+            if moved {
+                GdipGraphicsClear(graphics, 0);
+            } else {
+                // Erase only the region uploaded to the layered window, even on wide monitors.
+                GdipSetCompositingMode(graphics, CompositingModeSourceCopy);
+                solid(0, |brush| {
+                    GdipFillRectangleI(
+                        graphics,
+                        brush,
+                        dirty.left,
+                        dirty.top,
+                        dirty.right - dirty.left,
+                        dirty.bottom - dirty.top,
+                    );
+                });
+                GdipSetCompositingMode(graphics, CompositingModeSourceOver);
+            }
             GdipScaleWorldTransform(graphics, self.scale, self.scale, MatrixOrderAppend);
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            let mut transform = 0;
+            GdipSaveGraphics(graphics, &mut transform);
+            GdipTranslateWorldTransform(
+                graphics,
+                scene.notch.center - WIDTH * scene.notch.stretch * 0.5,
+                0.0,
+                MatrixOrderPrepend,
+            );
+            GdipScaleWorldTransform(graphics, scene.notch.stretch, 1.0, MatrixOrderPrepend);
 
             notch(
                 graphics,
@@ -363,10 +515,35 @@ impl Surface {
                 MatrixOrderPrepend,
             );
 
-            if scene.opening >= 0.96 {
-                draw_card(graphics, &self.typeface, &scene);
-            } else {
-                draw_status(graphics, &self.typeface, &scene, left, width, height);
+            if scene.notch.thin < 0.45 && height >= 23.0 {
+                GdipSetClipRect(graphics, left, 0.0, width, height, CombineModeReplace);
+                if scene.opening >= 0.96 && scene.notch.thin == 0.0 {
+                    draw_card(graphics, &self.typeface, &scene);
+                } else {
+                    draw_status(graphics, &self.typeface, &scene, left, width, height);
+                }
+                if let Some(eyes) = scene.eyes {
+                    draw_eyes(
+                        graphics,
+                        eyes,
+                        scene.opening,
+                        scene.idle_level,
+                        scene.notch.thin,
+                    );
+                }
+            }
+            GdipRestoreGraphics(graphics, transform);
+            if scene.guides > 0.0 {
+                let alpha = (scene.guides * 175.0).round() as u32;
+                let y = TOP_OVERDRAW as f32 / self.scale + 7.0;
+                for x in scene.anchors {
+                    solid((alpha / 4) << 24 | (TEXT & 0x00ffffff), |brush| {
+                        GdipFillEllipse(graphics, brush, x - 5.0, y - 5.0, 10.0, 10.0);
+                    });
+                    solid(alpha << 24 | (TEXT & 0x00ffffff), |brush| {
+                        GdipFillEllipse(graphics, brush, x - 2.5, y - 2.5, 5.0, 5.0);
+                    });
+                }
             }
 
             GdipDeleteGraphics(graphics);
@@ -384,11 +561,18 @@ impl Surface {
                 pptSrc: &source,
                 pblend: &blend,
                 dwFlags: ULW_ALPHA | if moved { 0 } else { ULW_EX_NORESIZE },
+                prcDirty: if moved { null() } else { &dirty },
                 ..Default::default()
             };
             let updated = UpdateLayeredWindowIndirect(hwnd, &info) != 0;
             if updated && moved {
                 self.initialized_at.set(Some((origin.x, origin.y)));
+            }
+            if updated {
+                self.previous_damage.set(Some(damage));
+            } else {
+                self.initialized_at.set(None);
+                self.previous_damage.set(None);
             }
             updated
         }
@@ -435,44 +619,65 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
 }
 
 unsafe fn notch(graphics: *mut GpGraphics, left: f32, width: f32, bottom: f32) {
-    const EAR: f32 = 10.0;
-    const RADIUS: f32 = 18.0;
-    let side = left + EAR;
-    let right = left + width - EAR;
-    let turn = bottom - RADIUS;
+    let ear = (bottom * 0.35).min(10.0);
+    let radius = (bottom - ear).min(18.0);
+    let side = left + ear;
+    let right = left + width - ear;
+    let turn = bottom - radius;
+    let diameter = 2.0 * radius;
     let mut path = null_mut();
     unsafe {
         if GdipCreatePath(FillModeAlternate, &mut path) != Ok {
             return;
         }
         // Mirrored cubic paths form the concave ears at the screen edge.
-        GdipAddPathBezier(path, left, 0.0, left + 8.0, 0.0, side, 6.0, side, EAR);
-        GdipAddPathLine(path, side, EAR, side, turn);
-        GdipAddPathArc(path, side, bottom - 36.0, 36.0, 36.0, 180.0, -90.0);
-        GdipAddPathLine(path, side + RADIUS, bottom, right - RADIUS, bottom);
-        GdipAddPathArc(path, right - 36.0, bottom - 36.0, 36.0, 36.0, 90.0, -90.0);
-        GdipAddPathLine(path, right, turn, right, EAR);
+        GdipAddPathBezier(
+            path,
+            left,
+            0.0,
+            left + 0.8 * ear,
+            0.0,
+            side,
+            0.6 * ear,
+            side,
+            ear,
+        );
+        GdipAddPathLine(path, side, ear, side, turn);
+        GdipAddPathArc(
+            path,
+            side,
+            bottom - diameter,
+            diameter,
+            diameter,
+            180.0,
+            -90.0,
+        );
+        GdipAddPathLine(path, side + radius, bottom, right - radius, bottom);
+        GdipAddPathArc(
+            path,
+            right - diameter,
+            bottom - diameter,
+            diameter,
+            diameter,
+            90.0,
+            -90.0,
+        );
+        GdipAddPathLine(path, right, turn, right, ear);
         GdipAddPathBezier(
             path,
             right,
-            EAR,
+            ear,
             right,
-            6.0,
-            right + 5.0,
+            0.6 * ear,
+            right + 0.5 * ear,
             0.0,
             left + width,
             0.0,
         );
+        GdipClosePathFigure(path);
         solid(PANEL, |brush| {
             GdipFillPath(graphics, brush, path);
         });
-        GdipSetClipPath(graphics, path, CombineModeReplace);
-        let mut pen = null_mut();
-        if GdipCreatePen1(EDGE, 2.0, UnitPixel, &mut pen) == Ok {
-            GdipDrawPath(graphics, pen, path);
-            GdipDeletePen(pen);
-        }
-        GdipResetClip(graphics);
         GdipDeletePath(path);
     }
 }
@@ -487,6 +692,7 @@ unsafe fn draw_status(
 ) {
     unsafe {
         let mid = height.min(32.0) * 0.5;
+        let reserve = if scene.eyes.is_some() { 41.0 } else { 0.0 };
         if scene.idle_level > 0.78 {
             if let Some(image) = scene.toast {
                 artwork(
@@ -502,8 +708,12 @@ unsafe fn draw_status(
                 label(
                     graphics,
                     family,
-                    "Скриншот на полке",
-                    rect(left + 52.0, mid - 8.0, width - 72.0, 20.0),
+                    if scene.eyes.is_some() {
+                        "Скриншот"
+                    } else {
+                        "Скриншот на полке"
+                    },
+                    rect(left + 52.0, mid - 8.0, width - 72.0 - reserve, 20.0),
                     12.0,
                     TEXT,
                 );
@@ -511,19 +721,29 @@ unsafe fn draw_status(
             }
             if let Some(volume) = scene.volume_feedback {
                 speaker(graphics, left + 33.0, mid - 6.0, volume == 0.0);
-                slider(graphics, left + 61.0, mid, width - 93.0, Some(volume));
+                slider(
+                    graphics,
+                    left + 61.0,
+                    mid,
+                    width - 93.0 - reserve,
+                    Some(volume),
+                );
                 return;
             }
             if scene.focus.running {
+                oval(
+                    graphics,
+                    rect(left + (width - reserve) * 0.5 - 32.0, mid - 2.0, 4.0, 4.0),
+                    ACTIVE_DOT,
+                );
                 family.draw(
                     graphics,
                     scene.focus.timer,
-                    rect(left, 0.0, width, 32.0),
+                    rect(left, 0.0, width - reserve, 32.0),
                     Style {
                         centered: true,
-                        semibold: true,
                         tabular: true,
-                        ..Style::body(15.0, ACCENT)
+                        ..Style::semibold(15.0, TEXT)
                     },
                 );
                 return;
@@ -544,50 +764,109 @@ unsafe fn draw_status(
                     rounded(
                         graphics,
                         rect(
-                            left + width - 59.0 + i as f32 * 5.0,
+                            left + width - 59.0 - reserve + i as f32 * 5.0,
                             mid - height * 0.5,
                             2.0,
                             height,
                         ),
                         1.0,
-                        ACCENT,
+                        TEXT,
                     );
                 }
                 return;
             }
         }
-        rounded(
-            graphics,
-            rect(WIDTH * 0.5 - 12.0, mid - 1.0, 24.0, 2.0),
-            1.0,
-            0xff25242c,
-        );
+        if scene.eyes.is_none() {
+            rounded(
+                graphics,
+                rect(WIDTH * 0.5 - 12.0, mid - 1.0, 24.0, 2.0),
+                1.0,
+                MUTED,
+            );
+        }
+    }
+}
+
+unsafe fn draw_eyes(graphics: *mut GpGraphics, eyes: Eyes, opening: f32, idle: f32, thin: f32) {
+    let size = 1.0 - 0.28 * opening;
+    let alpha = (1.0 - 2.5 * thin).max(0.0);
+    let center = Eyes::center(opening, idle) + eyes.look.0 * size;
+    let y = 14.0 + 2.0 * idle * (1.0 - opening) + 4.0 * opening + eyes.look.1 * size;
+    let stroke = (eyes.width + (2.0 - eyes.width) * eyes.blink) * size;
+    let span = (4.3 * eyes.smile + 2.7 * eyes.blink) * size;
+    let rise = 0.5 * (eyes.height - eyes.width) * (1.0 - eyes.blink) * size;
+    let arc = 5.8 * eyes.smile * (1.0 - eyes.blink) * size;
+    let lean = eyes.lean * size;
+    unsafe {
+        for (padding, opacity) in [(2.0, 18.0), (0.0, 250.0)] {
+            let color =
+                ((opacity * alpha * (1.0 - eyes.dizzy)).round() as u32) << 24 | (TEXT & 0x00ffffff);
+            let mut pen = null_mut();
+            if GdipCreatePen1(color, stroke + padding * size, UnitPixel, &mut pen) != Ok {
+                continue;
+            }
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            for side in [-1.0, 1.0] {
+                let x = center + side * 10.0 * size;
+                // Rounded cubic stems morph from upright capsules into smiling arcs.
+                GdipDrawBezier(
+                    graphics,
+                    pen,
+                    x - span - lean,
+                    y - rise,
+                    x - 0.45 * span - 0.35 * lean,
+                    y - 0.35 * rise - arc,
+                    x + 0.45 * span + 0.35 * lean,
+                    y + 0.35 * rise - arc,
+                    x + span + lean,
+                    y + rise + 0.01,
+                );
+            }
+            GdipDeletePen(pen);
+        }
+        if eyes.dizzy > 0.0 {
+            let visibility = alpha * eyes.dizzy;
+            let rim = ((240.0 * visibility).round() as u32) << 24 | (TEXT & 0x00ffffff);
+            let shadow = ((192.0 * visibility).round() as u32) << 24;
+            for side in [-1.0, 1.0] {
+                let x = center + side * 10.0 * size;
+                oval(
+                    graphics,
+                    rect(x - 5.5 * size, y - 5.5 * size, 11.0 * size, 11.0 * size),
+                    rim,
+                );
+                oval(
+                    graphics,
+                    rect(x - 3.9 * size, y - 3.9 * size, 7.8 * size, 7.8 * size),
+                    shadow,
+                );
+                let angle = eyes.orbit + side * 0.85;
+                oval(
+                    graphics,
+                    rect(
+                        x + (angle.cos() * 2.7 - 1.4) * size,
+                        y + (angle.sin() * 2.7 - 1.4) * size,
+                        2.8 * size,
+                        2.8 * size,
+                    ),
+                    rim,
+                );
+            }
+        }
     }
 }
 
 unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
     unsafe {
-        rounded(graphics, rect(LEFT, 5.0, 181.0, 27.0), 9.0, 0xff14131b);
-        for (index, (tab, name)) in [
-            (Tab::Hub, "Хаб"),
-            (Tab::Remote, "Пульт"),
-            (Tab::Focus, "Фокус"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pill = rect(LEFT + 3.0 + index as f32 * 59.0, 8.0, 56.0, 21.0);
-            if scene.tab == tab {
-                rounded(graphics, pill, 7.0, 0xff302742);
-            }
+        for (tab, name) in TABS {
             font.draw(
                 graphics,
                 name,
-                pill,
+                tab_rect(tab.slot()),
                 Style {
                     centered: true,
-                    semibold: true,
-                    ..Style::body(13.0, if scene.tab == tab { TEXT } else { MUTED })
+                    ..Style::heading(12.0, if scene.tab == tab { TEXT } else { INACTIVE_TAB })
                 },
             );
         }
@@ -598,81 +877,232 @@ unsafe fn draw_card(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_
         font.draw(
             graphics,
             &summary,
-            rect(411.0, 6.0, 144.0, 24.0),
+            rect(
+                if scene.eyes.is_some() { 365.0 } else { 411.0 },
+                6.0,
+                144.0,
+                24.0,
+            ),
             Style {
                 tabular: true,
                 centered: true,
-                ..Style::body(12.0, MUTED)
+                ..Style::body(11.0, MUTED)
             },
         );
+        solid(SEPARATOR, |brush| {
+            GdipFillRectangle(
+                graphics,
+                brush,
+                RULE_X,
+                44.0,
+                1.0 / scene.notch.scale,
+                100.0,
+            );
+        });
         match scene.tab {
-            Tab::Hub => {
-                draw_hub(graphics, font, scene);
-                draw_shelf(graphics, font, scene);
-            }
+            Tab::Media => draw_media(graphics, font, scene),
+            Tab::Shelf => draw_shelf(graphics, font, scene),
             Tab::Remote => draw_remote(graphics, font, scene),
-            Tab::Focus => draw_focus(graphics, font, &scene.focus),
+            Tab::Focus => draw_focus(graphics, font, scene),
         }
     }
 }
 
-unsafe fn draw_hub(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+unsafe fn draw_media(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
     unsafe {
-        let height = 38.0 + 41.0 * scene.playback_level;
-        rounded(
+        artwork(graphics, font, scene.cover, LEFT, 54.0, 56.0, 10.0, "♪");
+        let title = match scene.track {
+            Some(track) if !track.title.is_empty() => track.title.as_str(),
+            Some(_) => "Текущий трек",
+            None => "Сейчас ничего не играет",
+        };
+        font.draw(
             graphics,
-            rect(LEFT, BODY_Y, LEFT_WIDTH, height),
-            11.0,
-            0xff15131c,
+            title,
+            rect(98.0, 51.0, 198.0, 23.0),
+            Style::heading(14.0, TEXT),
         );
-        if let Some(track) = scene
-            .track
-            .filter(|track| track.playing && scene.playback_level > 0.85)
-        {
-            artwork(graphics, font, scene.cover, 36.0, 50.0, 43.0, 7.0, "♪");
-            label(
-                graphics,
-                font,
-                if track.title.is_empty() {
-                    "Воспроизведение"
-                } else {
-                    &track.title
-                },
-                rect(88.0, 47.0, 155.0, 20.0),
-                14.0,
-                TEXT,
-            );
+        if let Some(track) = scene.track {
             label(
                 graphics,
                 font,
                 &track.artist,
-                rect(88.0, 67.0, 155.0, 15.0),
-                12.0,
+                rect(98.0, 74.0, 198.0, 17.0),
+                11.0,
                 MUTED,
             );
-            for (index, x) in [111.0, 153.0, 195.0].into_iter().enumerate() {
-                transport(graphics, x, 98.0, index, true);
+            for index in 0..3 {
+                let area = transport_rect(index);
+                transport(graphics, area, index, track.playing, hovered(scene, area));
             }
+            if let Some(timeline) = track.timeline {
+                draw_timeline(graphics, font, timeline, track.playing);
+            }
+        }
+        let (x, width, y) = volume_track(Tab::Media);
+        label(
+            graphics,
+            font,
+            "Громкость",
+            rect(RIGHT, 49.0, 120.0, 20.0),
+            12.0,
+            TEXT,
+        );
+        let level = scene
+            .audio
+            .map(|(value, muted)| if muted { 0.0 } else { value });
+        slider(graphics, x, y, width, level);
+        if let Some((_, muted)) = scene.audio {
+            if hovered(scene, MUTE_RECT) {
+                rounded(graphics, MUTE_RECT, 6.0, HOVER);
+            }
+            speaker(graphics, MUTE_RECT.X + 6.0, y - 6.0, muted);
+        }
+        if scene.output.available && (hovered(scene, OUTPUT_RECT) || scene.output_rows > 0) {
+            rounded(graphics, OUTPUT_RECT, 6.0, HOVER);
+        }
+        label(
+            graphics,
+            font,
+            "Выход",
+            rect(RIGHT + 6.0, OUTPUT_RECT.Y, 44.0, OUTPUT_RECT.Height),
+            11.0,
+            MUTED,
+        );
+        let name = if scene.output_error {
+            "Не удалось переключить"
         } else {
+            scene.output.name.as_deref().unwrap_or("Нет устройства")
+        };
+        label(
+            graphics,
+            font,
+            name,
+            rect(RIGHT + 50.0, OUTPUT_RECT.Y, 151.0, OUTPUT_RECT.Height),
+            11.0,
+            if scene.output.name.is_some() || scene.output_error {
+                TEXT
+            } else {
+                MUTED
+            },
+        );
+        if scene.output.available {
             label(
                 graphics,
                 font,
-                scene.track.map_or("Сейчас ничего не играет", |track| {
-                    track.title.as_str()
-                }),
-                rect(37.0, 44.0, 167.0, 28.0),
-                12.0,
-                MUTED,
+                if scene.output_rows > 0 { "▴" } else { "▾" },
+                rect(RIGHT + 207.0, OUTPUT_RECT.Y, 15.0, OUTPUT_RECT.Height),
+                14.0,
+                TEXT,
             );
-            if scene.track.is_some() {
-                transport(graphics, 227.0, 58.0, 1, false);
+        }
+        if scene.output_rows > 0 {
+            draw_output_list(graphics, font, scene);
+        }
+    }
+}
+
+unsafe fn draw_output_list(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+    let devices = &scene.output.devices;
+    unsafe {
+        solid(SEPARATOR, |brush| {
+            GdipFillRectangle(graphics, brush, LEFT, 153.0, 520.0, 1.0 / scene.notch.scale);
+        });
+        for (index, device) in devices
+            .iter()
+            .skip(scene.output_offset)
+            .take(scene.output_rows)
+            .enumerate()
+        {
+            let area = output_row(index);
+            let current = scene.output.current.as_deref() == Some(&device.id);
+            if current || hovered(scene, area) {
+                rounded(
+                    graphics,
+                    area,
+                    6.0,
+                    if hovered(scene, area) { HOVER } else { BUTTON },
+                );
+            }
+            label(
+                graphics,
+                font,
+                &device.name,
+                rect(LEFT + 11.0, area.Y, area.Width - 46.0, area.Height),
+                12.0,
+                TEXT,
+            );
+            if current {
+                label(
+                    graphics,
+                    font,
+                    "✓",
+                    rect(LEFT + area.Width - 32.0, area.Y, 19.0, area.Height),
+                    13.0,
+                    TEXT,
+                );
             }
         }
-        let (x, width, y) = volume_track(Tab::Hub, scene.playback_level);
-        if let Some((value, muted)) = scene.audio {
-            speaker(graphics, 33.0, y - 6.0, muted);
-            slider(graphics, x, y, width, Some(if muted { 0.0 } else { value }));
+        if devices.len() > scene.output_rows {
+            let track_height = OUTPUT_ROW_HEIGHT * scene.output_rows as f32;
+            let thumb = track_height * scene.output_rows as f32 / devices.len() as f32;
+            let y = OUTPUT_LIST_Y
+                + (track_height - thumb) * scene.output_offset as f32
+                    / (devices.len() - scene.output_rows) as f32;
+            rounded(graphics, rect(552.0, y, 2.0, thumb), 1.0, MUTED);
         }
+    }
+}
+
+unsafe fn draw_timeline(
+    graphics: *mut GpGraphics,
+    font: &Typeface,
+    timeline: crate::media::Timeline,
+    playing: bool,
+) {
+    use crate::media::TICKS_PER_SECOND;
+    let elapsed = timeline.elapsed(playing);
+    let fraction = elapsed as f32 / timeline.duration as f32;
+    let display_time = |ticks: i64| {
+        let seconds = ticks / TICKS_PER_SECOND;
+        if seconds >= 3600 {
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        } else {
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        }
+    };
+    unsafe {
+        rounded(graphics, rect(LEFT, 130.0, 268.0, 2.0), 1.0, HOVER);
+        rounded(
+            graphics,
+            rect(LEFT, 130.0, 268.0 * fraction, 2.0),
+            1.0,
+            TEXT,
+        );
+        let style = Style {
+            tabular: true,
+            ..Style::body(11.0, MUTED)
+        };
+        font.draw(
+            graphics,
+            &display_time(elapsed),
+            rect(LEFT, 135.0, 64.0, 17.0),
+            style,
+        );
+        font.draw(
+            graphics,
+            &display_time(timeline.duration),
+            rect(242.0, 135.0, 54.0, 17.0),
+            Style {
+                centered: true,
+                ..style
+            },
+        );
     }
 }
 
@@ -690,7 +1120,7 @@ unsafe fn draw_remote(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<
         ),
         (
             "Тема",
-            Some(remote.dark),
+            Some(!remote.dark),
             if remote.dark {
                 "Тёмная"
             } else {
@@ -699,7 +1129,7 @@ unsafe fn draw_remote(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<
         ),
         (
             "Микрофон",
-            remote.mic.map(|muted| !muted),
+            remote.mic,
             match remote.mic {
                 Some(true) => "Выключен",
                 Some(false) => "Включён",
@@ -708,7 +1138,7 @@ unsafe fn draw_remote(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<
         ),
         (
             "Иконки",
-            remote.icons,
+            remote.icons.map(|visible| !visible),
             match remote.icons {
                 Some(true) => "Видны",
                 Some(false) => "Скрыты",
@@ -717,46 +1147,46 @@ unsafe fn draw_remote(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<
         ),
     ];
     unsafe {
-        for (index, (name, enabled, status)) in tiles.into_iter().enumerate() {
+        for (index, (name, highlight, status)) in tiles.into_iter().enumerate() {
             let area = toggle_rect(index);
-            let on = enabled == Some(true);
+            let on = highlight == Some(true);
+            let hot = highlight.is_some() && hovered(scene, area);
             rounded(
                 graphics,
                 area,
-                10.0,
-                if on { 0xff2c2340 } else { 0xff171620 },
+                7.0,
+                if on {
+                    TEXT
+                } else if hot {
+                    HOVER
+                } else {
+                    BUTTON
+                },
             );
+            let title = if on { PANEL } else { TEXT };
+            let details = if on { PANEL } else { MUTED };
             font.draw(
                 graphics,
                 name,
-                rect(area.X + 10.0, area.Y + 5.0, 87.0, 20.0),
-                Style {
-                    semibold: true,
-                    ..Style::body(13.0, TEXT)
-                },
+                rect(area.X + 10.0, area.Y + 3.0, 106.0, 17.0),
+                Style::medium(12.0, title),
             );
             label(
                 graphics,
                 font,
                 status,
-                rect(area.X + 10.0, area.Y + 26.0, 89.0, 17.0),
-                12.0,
-                if on { ACCENT } else { MUTED },
+                rect(area.X + 10.0, area.Y + 20.0, 108.0, 13.0),
+                11.0,
+                details,
             );
-            if enabled.is_some() {
+            if index == 2 && on {
                 oval(
                     graphics,
-                    rect(area.X + 96.0, area.Y + 14.0, 5.0, 5.0),
-                    if on { ACCENT } else { 0xff565360 },
+                    rect(area.X + 117.0, area.Y + 10.0, 4.0, 4.0),
+                    MIC_MUTED_DOT,
                 );
             }
         }
-        rounded(
-            graphics,
-            rect(RIGHT, BODY_Y, RIGHT_WIDTH, BODY_HEIGHT),
-            11.0,
-            0xff13121a,
-        );
         let volume = scene
             .audio
             .map(|(value, muted)| if muted { 0.0 } else { value });
@@ -792,14 +1222,13 @@ unsafe fn draw_remote(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<
             || "—".into(),
             |(used, total)| format!("{used:.1} / {total:.1} ГБ").replace('.', ","),
         );
-        font.draw(
+        label(
             graphics,
-            &format!("CPU {cpu}   ·   ОЗУ {memory}"),
-            rect(281.0, 118.0, 260.0, 24.0),
-            Style {
-                tabular: true,
-                ..Style::body(12.0, MUTED)
-            },
+            font,
+            &format!("CPU {cpu}  ·  RAM {memory}"),
+            rect(RIGHT, 119.0, CONTROL_TRACK_WIDTH, 21.0),
+            11.0,
+            MUTED,
         );
     }
 }
@@ -829,7 +1258,7 @@ unsafe fn remote_slider(
             Style {
                 centered: true,
                 tabular: true,
-                ..Style::body(12.0, MUTED)
+                ..Style::body(11.0, MUTED)
             },
         );
         slider(graphics, CONTROL_TRACK_X, y, CONTROL_TRACK_WIDTH, level);
@@ -838,104 +1267,130 @@ unsafe fn remote_slider(
 
 unsafe fn slider(graphics: *mut GpGraphics, x: f32, y: f32, width: f32, level: Option<f32>) {
     unsafe {
-        rounded(graphics, rect(x, y - 1.5, width, 3.0), 1.5, TRACK);
+        rounded(graphics, rect(x, y - 1.5, width, 3.0), 1.5, HOVER);
         if let Some(level) = level {
             let fill = width * level;
-            rounded(graphics, rect(x, y - 1.5, fill, 3.0), 1.5, ACCENT);
-            oval(graphics, rect(x + fill - 3.5, y - 3.5, 7.0, 7.0), TEXT);
+            rounded(graphics, rect(x, y - 1.5, fill, 3.0), 1.5, TEXT);
+            oval(graphics, rect(x + fill - 2.5, y - 2.5, 5.0, 5.0), TEXT);
         }
     }
 }
 
-unsafe fn draw_focus(graphics: *mut GpGraphics, font: &Typeface, focus: &FocusView<'_>) {
+unsafe fn draw_focus(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+    let focus = &scene.focus;
     unsafe {
-        rounded(
-            graphics,
-            rect(LEFT, BODY_Y, LEFT_WIDTH, BODY_HEIGHT),
-            11.0,
-            0xff15131c,
-        );
         font.draw(
             graphics,
             focus.timer,
-            rect(36.0, 43.0, 191.0, 37.0),
+            rect(LEFT, 56.0, 168.0, 48.0),
             Style {
                 tabular: true,
-                semibold: true,
-                ..Style::body(29.0, TEXT)
+                ..Style::semibold(32.0, TEXT)
             },
         );
+        if focus.running {
+            oval(graphics, rect(134.0, 79.0, 4.0, 4.0), ACTIVE_DOT);
+        }
+        rounded(graphics, rect(LEFT, 117.0, 268.0, 2.0), 1.0, BUTTON);
+        rounded(
+            graphics,
+            rect(LEFT, 117.0, 268.0 * focus.remaining_fraction, 2.0),
+            1.0,
+            TEXT,
+        );
         for (index, minutes) in crate::focus::PRESETS.into_iter().enumerate() {
-            let selected = focus.preset == index;
-            button(
+            let area = preset_rect(index);
+            text_control(
                 graphics,
                 font,
                 &format!("{minutes}м"),
-                preset_rect(index),
-                selected,
+                area,
+                if focus.preset == index { TEXT } else { MUTED },
+                hovered(scene, area),
             );
+            if index < 2 {
+                label(
+                    graphics,
+                    font,
+                    "·",
+                    rect(area.X + area.Width + 3.0, area.Y, 7.0, area.Height),
+                    12.0,
+                    MUTED,
+                );
+            }
         }
-        button(
+        rounded(
             graphics,
-            font,
+            START_RECT,
+            7.0,
+            if hovered(scene, START_RECT) {
+                0xffdddddd
+            } else {
+                TEXT
+            },
+        );
+        font.draw(
+            graphics,
             if focus.running {
                 "Пауза"
             } else {
                 "Старт"
             },
-            rect(36.0, 115.0, 106.0, 25.0),
-            true,
+            START_RECT,
+            Style {
+                centered: true,
+                ..Style::medium(12.0, PANEL)
+            },
         );
-        button(
+        text_control(
             graphics,
             font,
             "Сброс",
-            rect(149.0, 115.0, 91.0, 25.0),
-            false,
+            RESET_RECT,
+            MUTED,
+            hovered(scene, RESET_RECT),
         );
-        rounded(
-            graphics,
-            rect(RIGHT, BODY_Y, RIGHT_WIDTH, BODY_HEIGHT),
-            11.0,
-            0xff15131c,
-        );
+    }
+}
+
+unsafe fn draw_history(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'_>) {
+    unsafe {
         font.draw(
             graphics,
             "История буфера",
-            rect(278.0, 42.0, 149.0, 17.0),
-            Style {
-                semibold: true,
-                ..Style::body(13.0, TEXT)
-            },
+            rect(RIGHT, 44.0, 141.0, 20.0),
+            Style::heading(14.0, TEXT),
         );
-        if focus.copied {
+        if scene.history_copied {
             label(
                 graphics,
                 font,
                 "Скопировано",
-                rect(445.0, 42.0, 102.0, 17.0),
-                12.0,
-                ACCENT,
+                rect(468.0, 44.0, 80.0, 20.0),
+                11.0,
+                MUTED,
             );
         }
-        if focus.history.is_empty() {
+        if scene.history.is_empty() {
             label(
                 graphics,
                 font,
                 "Здесь появится скопированный текст",
-                rect(278.0, 88.0, 268.0, 24.0),
-                12.0,
+                rect(RIGHT, 86.0, 228.0, 25.0),
+                11.0,
                 MUTED,
             );
         }
-        for (index, text) in focus.history.iter().enumerate() {
+        for (index, text) in scene.history.iter().enumerate() {
             let row = history_rect(index);
-            rounded(graphics, row, 6.0, 0xff211f2b);
+            if hovered(scene, row) && !scene.receiving {
+                rounded(graphics, row, 5.0, HOVER);
+            }
             label(
                 graphics,
                 font,
                 text,
-                rect(row.X + 8.0, row.Y, row.Width - 16.0, row.Height),
+                rect(row.X + 5.0, row.Y, row.Width - 10.0, row.Height),
                 12.0,
                 TEXT,
             );
@@ -943,28 +1398,25 @@ unsafe fn draw_focus(graphics: *mut GpGraphics, font: &Typeface, focus: &FocusVi
     }
 }
 
-unsafe fn button(
+unsafe fn text_control(
     graphics: *mut GpGraphics,
     font: &Typeface,
     title: &str,
     area: RectF,
-    accent: bool,
+    color: u32,
+    hot: bool,
 ) {
     unsafe {
-        rounded(
-            graphics,
-            area,
-            7.0,
-            if accent { 0xff35294d } else { 0xff22202c },
-        );
+        if hot {
+            rounded(graphics, area, 6.0, HOVER);
+        }
         font.draw(
             graphics,
             title,
             area,
             Style {
                 centered: true,
-                semibold: true,
-                ..Style::body(12.0, if accent { 0xffe9dfff } else { TEXT })
+                ..Style::body(12.0, color)
             },
         );
     }
@@ -988,12 +1440,14 @@ unsafe fn artwork(
         }
         round_path(path, bounds, corner);
         if let Some(image) = image {
-            GdipSetClipPath(graphics, path, CombineModeReplace);
+            let mut state = 0;
+            GdipSaveGraphics(graphics, &mut state);
+            GdipSetClipPath(graphics, path, CombineModeIntersect);
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
             GdipDrawImageRect(graphics, image.0.cast(), x, y, size, size);
-            GdipResetClip(graphics);
+            GdipRestoreGraphics(graphics, state);
         } else {
-            solid(TRACK, |brush| {
+            solid(BUTTON, |brush| {
                 GdipFillPath(graphics, brush, path);
             });
             let glyph_size = if fallback.chars().count() > 1 {
@@ -1007,8 +1461,7 @@ unsafe fn artwork(
                 bounds,
                 Style {
                     centered: true,
-                    semibold: true,
-                    ..Style::body(glyph_size, ACCENT)
+                    ..Style::medium(glyph_size, TEXT)
                 },
             );
         }
@@ -1019,61 +1472,66 @@ unsafe fn artwork(
 unsafe fn draw_shelf(graphics: *mut GpGraphics, typeface: &Typeface, scene: &Scene<'_>) {
     let intensity = scene.receiving_level;
     unsafe {
-        let zone = rect(RIGHT, BODY_Y, RIGHT_WIDTH, BODY_HEIGHT);
-        rounded(graphics, zone, 11.0, 0xff14121c);
-        if intensity > 0.0 {
-            shelf_border(graphics, zone, intensity);
+        draw_history(graphics, typeface, scene);
+        if scene.receiving {
+            shelf_border(graphics, rect(24.0, 42.0, 276.0, 103.0), intensity);
         }
 
-        let empty = scene.tiles.is_empty() && !scene.receiving;
-        let top = if empty { 84.0 } else { 43.0 };
+        let empty = scene.tiles.is_empty();
+        let top = if empty { 85.0 } else { 44.0 };
         let lift = if scene.motion { 3.0 * intensity } else { 0.0 };
         let accent = if scene.receiving || scene.copied {
-            ACCENT
+            TEXT
         } else {
             MUTED
         };
         let caption = if scene.receiving {
-            "Отпусти, чтобы положить на полку"
+            "Отпусти, чтобы добавить"
         } else if scene.copied {
             "Скопировано"
         } else {
-            "Перетащи файл или скриншот"
+            if empty {
+                "Перетащи файлы сюда"
+            } else {
+                "Файлы и скриншоты"
+            }
         };
-        drop_icon(graphics, 281.0, top + 4.0 - lift, accent);
+        drop_icon(
+            graphics,
+            if empty { 83.0 } else { 38.0 },
+            top + 4.0 - lift,
+            accent,
+        );
         label(
             graphics,
             typeface,
             caption,
             rect(
-                300.0,
+                if empty { 105.0 } else { 58.0 },
                 top,
-                if scene.receiving { 246.0 } else { 188.0 },
+                if scene.receiving { 205.0 } else { 174.0 },
                 20.0,
             ),
             12.0,
             accent,
         );
 
-        if !scene.tiles.is_empty() && !scene.receiving {
-            label(
+        if !empty && !scene.receiving {
+            text_control(
                 graphics,
                 typeface,
                 "Очистить",
-                rect(SHELF_CLEAR_X, 43.0, 58.0, 20.0),
-                12.0,
+                CLEAR_RECT,
                 MUTED,
+                hovered(scene, CLEAR_RECT),
             );
         }
         for (index, tile) in scene.tiles.iter().enumerate() {
             let card = tile_rect(index);
             let (x, y) = (card.X, card.Y);
-            rounded(
-                graphics,
-                card,
-                10.0,
-                if tile.hovered { 0xff262333 } else { 0xff1c1b25 },
-            );
+            if tile.hovered {
+                rounded(graphics, card, 6.0, HOVER);
+            }
             artwork(
                 graphics,
                 typeface,
@@ -1094,7 +1552,7 @@ unsafe fn draw_shelf(graphics: *mut GpGraphics, typeface: &Typeface, scene: &Sce
             );
             if tile.hovered || tile.copied {
                 let mut pen = null_mut();
-                let color = if tile.copied { ACCENT } else { MUTED };
+                let color = if tile.copied { TEXT } else { MUTED };
                 if GdipCreatePen1(color, 1.4, UnitPixel, &mut pen) == Ok {
                     let center = x + card.Width - 11.0;
                     let middle = y + card.Height * 0.5;
@@ -1139,7 +1597,7 @@ unsafe fn draw_shelf(graphics: *mut GpGraphics, typeface: &Typeface, scene: &Sce
             if tile.drag_fade > 0.0 {
                 // Composite the tile toward the shelf color without moving its hit target.
                 let alpha = (116.0 * tile.drag_fade).round() as u32;
-                rounded(graphics, card, 10.0, (alpha << 24) | 0x101017);
+                rounded(graphics, card, 7.0, alpha << 24);
             }
         }
     }
@@ -1152,16 +1610,12 @@ unsafe fn shelf_border(graphics: *mut GpGraphics, bounds: RectF, intensity: f32)
             return;
         }
         round_path(path, bounds, 12.0);
-        for (alpha, thickness, dashed) in [(41.0, 5.0, false), (195.0, 1.0, true)] {
-            let color = (((alpha * intensity).round() as u32) << 24) | 0xa78bfa;
-            let mut pen = null_mut();
-            if GdipCreatePen1(color, thickness, UnitPixel, &mut pen) == Ok {
-                if dashed {
-                    GdipSetPenDashStyle(pen, DashStyleDash);
-                }
-                GdipDrawPath(graphics, pen, path);
-                GdipDeletePen(pen);
-            }
+        let color = (((170.0 * intensity).round() as u32) << 24) | (TEXT & 0x00ffffff);
+        let mut pen = null_mut();
+        if GdipCreatePen1(color, 1.0, UnitPixel, &mut pen) == Ok {
+            GdipSetPenDashStyle(pen, DashStyleDash);
+            GdipDrawPath(graphics, pen, path);
+            GdipDeletePen(pen);
         }
         GdipDeletePath(path);
     }
@@ -1185,12 +1639,23 @@ unsafe fn drop_icon(graphics: *mut GpGraphics, x: f32, y: f32, color: u32) {
     }
 }
 
-unsafe fn transport(graphics: *mut GpGraphics, x: f32, y: f32, index: usize, playing: bool) {
+unsafe fn transport(
+    graphics: *mut GpGraphics,
+    area: RectF,
+    index: usize,
+    playing: bool,
+    hot: bool,
+) {
+    let x = area.X + area.Width * 0.5;
+    let y = area.Y + area.Height * 0.5;
+    let color = TEXT;
     unsafe {
-        rounded(graphics, rect(x - 13.0, y - 13.0, 26.0, 26.0), 7.0, TRACK);
+        if hot {
+            rounded(graphics, area, 6.0, HOVER);
+        }
         if index == 1 && playing {
             for dx in [-4.0, 2.0] {
-                rounded(graphics, rect(x + dx, y - 5.0, 2.0, 10.0), 1.0, TEXT);
+                rounded(graphics, rect(x + dx, y - 5.0, 2.0, 10.0), 1.0, color);
             }
             return;
         }
@@ -1209,7 +1674,7 @@ unsafe fn transport(graphics: *mut GpGraphics, x: f32, y: f32, index: usize, pla
                 Y: y + 5.0,
             },
         ];
-        solid(TEXT, |brush| {
+        solid(color, |brush| {
             GdipFillPolygon(graphics, brush, points.as_ptr(), 3, FillModeAlternate);
         });
         if index != 1 {
@@ -1217,7 +1682,7 @@ unsafe fn transport(graphics: *mut GpGraphics, x: f32, y: f32, index: usize, pla
                 graphics,
                 rect(x + 5.0 * dir - 0.75, y - 5.0, 1.5, 10.0),
                 0.75,
-                TEXT,
+                color,
             );
         }
     }
@@ -1225,8 +1690,26 @@ unsafe fn transport(graphics: *mut GpGraphics, x: f32, y: f32, index: usize, pla
 
 pub struct Image(*mut GpBitmap);
 
+enum Preview {
+    Cover,
+    File,
+    Screenshot,
+}
+
 impl Image {
     pub unsafe fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        unsafe { Self::decode(bytes, Preview::Cover).map(|(image, _)| image) }
+    }
+
+    pub unsafe fn file_preview(bytes: &[u8]) -> Option<Self> {
+        unsafe { Self::decode(bytes, Preview::File).map(|(image, _)| image) }
+    }
+
+    pub unsafe fn screenshot(bytes: &[u8]) -> Option<(Self, Option<u64>)> {
+        unsafe { Self::decode(bytes, Preview::Screenshot) }
+    }
+
+    unsafe fn decode(bytes: &[u8], preview: Preview) -> Option<(Self, Option<u64>)> {
         use windows::{Win32::UI::Shell::SHCreateMemStream, core::Interface};
         unsafe {
             let stream = SHCreateMemStream(Some(bytes))?;
@@ -1254,6 +1737,32 @@ impl Image {
             if GdipGetImageGraphicsContext(image.0.cast(), &mut graphics) != Ok {
                 return None;
             }
+            let mut attributes = null_mut();
+            if !matches!(preview, Preview::Cover) {
+                let gray = ColorMatrix {
+                    m: [
+                        0.2126, 0.2126, 0.2126, 0.0, 0.0, 0.7152, 0.7152, 0.7152, 0.0, 0.0, 0.0722,
+                        0.0722, 0.0722, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                    ],
+                };
+                if GdipCreateImageAttributes(&mut attributes) != Ok {
+                    GdipDeleteGraphics(graphics);
+                    return None;
+                }
+                if GdipSetImageAttributesColorMatrix(
+                    attributes,
+                    ColorAdjustTypeBitmap,
+                    1,
+                    &gray,
+                    null(),
+                    ColorMatrixFlagsDefault,
+                ) != Ok
+                {
+                    GdipDisposeImageAttributes(attributes);
+                    GdipDeleteGraphics(graphics);
+                    return None;
+                }
+            }
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
             let side = width.min(height) as f32;
             let status = GdipDrawImageRectRect(
@@ -1268,12 +1777,58 @@ impl Image {
                 side,
                 side,
                 UnitPixel,
-                std::ptr::null(),
+                attributes,
                 0,
                 null_mut(),
             );
+            if !attributes.is_null() {
+                GdipDisposeImageAttributes(attributes);
+            }
             GdipDeleteGraphics(graphics);
-            (status == Ok).then_some(image)
+            (status == Ok).then(|| {
+                let fingerprint = if matches!(preview, Preview::Screenshot) {
+                    source.fingerprint(width, height)
+                } else {
+                    None
+                };
+                (image, fingerprint)
+            })
+        }
+    }
+
+    unsafe fn fingerprint(&self, width: u32, height: u32) -> Option<u64> {
+        let bounds = Rect {
+            X: 0,
+            Y: 0,
+            Width: width as i32,
+            Height: height as i32,
+        };
+        let mut pixels = BitmapData::default();
+        const ARGB: i32 = 0x0026200a;
+        unsafe {
+            if GdipBitmapLockBits(self.0, &bounds, ImageLockModeRead as u32, ARGB, &mut pixels)
+                != Ok
+            {
+                return None;
+            }
+            let mut hash = DefaultHasher::new();
+            hash.write_u32(width);
+            hash.write_u32(height);
+            let mut rgb = vec![0; width as usize * 3];
+            for row in 0..height as isize {
+                let start = pixels
+                    .Scan0
+                    .cast::<u8>()
+                    .offset(row * pixels.Stride as isize);
+                // Clipboard bitmaps can lose their alpha channel when Windows converts them.
+                let source = std::slice::from_raw_parts(start, width as usize * 4);
+                for (target, pixel) in rgb.chunks_exact_mut(3).zip(source.chunks_exact(4)) {
+                    target.copy_from_slice(&pixel[..3]);
+                }
+                hash.write(&rgb);
+            }
+            GdipBitmapUnlockBits(self.0, &mut pixels);
+            Some(hash.finish())
         }
     }
 }

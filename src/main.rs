@@ -1,21 +1,28 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod controls;
 mod display;
 mod focus;
+mod foreground;
+mod mascot;
 mod media;
 mod paint;
+mod position;
 mod shelf;
 mod typeface;
 
+use mascot::{Eyes, Mascot, Reaction};
 use paint::{
-    BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, FocusView, Image, RemoteView,
-    SHELF_CLEAR_X, Scene, Surface, TOP_OVERDRAW, Tab, Tile, WIDTH, dimensions, focus_action,
-    history_at, media_at, preset_at, tab_at, tile_at, toggle_at, volume_track,
+    BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, FocusView, Image, Notch, OPEN_HEIGHT,
+    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Surface, TOP_OVERDRAW, Tab, Tile, WIDTH,
+    focus_action, history_at, media_at, mute_at, output_at, output_row_at, preset_at,
+    shelf_clear_at, tab_at, tile_at, toggle_at, volume_track,
 };
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
@@ -33,7 +40,6 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::*,
             GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, Ok as GDI_OK},
         },
@@ -44,7 +50,7 @@ use windows_sys::{
             },
             LibraryLoader::GetModuleHandleW,
             Power::*,
-            SystemInformation::GetLocalTime,
+            SystemInformation::{GetLocalTime, GetTickCount},
             SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING},
         },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -64,20 +70,42 @@ const EQ_TIMER: usize = 5;
 const COPY_TIMER: usize = 6;
 const DRAG_OUT: u32 = WM_APP + 3;
 const WHEEL_VOLUME: u32 = WM_APP + 5;
+const DISMISS: u32 = WM_APP + 6;
+const OUTPUT_SCROLL: u32 = WM_APP + 7;
+const TOGGLE_HOTKEY: i32 = 1;
 const VOLUME_TIMER: usize = 7;
-const HOVER_DELAY: Duration = Duration::from_millis(300);
+const COVER_RELEASE_DELAY: Duration = Duration::from_millis(240);
+const FAR_DISMISS_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy)]
+struct ScreenshotIdentity {
+    encoded: u64,
+    pixels: Option<u64>,
+}
+
+impl ScreenshotIdentity {
+    fn matches(self, other: Self) -> bool {
+        self.encoded == other.encoded || (self.pixels.is_some() && self.pixels == other.pixels)
+    }
+}
 
 struct FileTile {
     path: PathBuf,
     name: String,
     preview: Option<Image>,
     kind: String,
+    screenshot: Option<ScreenshotIdentity>,
 }
 
 struct Press {
-    path: PathBuf,
+    item: DragItem,
     x: f32,
     y: f32,
+}
+
+enum DragItem {
+    File(PathBuf),
+    Text(String),
 }
 
 thread_local! {
@@ -89,13 +117,29 @@ struct Island {
     monitor: RECT,
     origin: POINT,
     scale: f32,
+    position: position::Position,
+    mascot: Mascot,
+    file_near: bool,
+    foreground: foreground::Foreground,
+    game_hidden: bool,
+    game_ended_since: Option<Instant>,
+    covered: bool,
+    uncovered_since: Option<Instant>,
+    thin: f32,
+    thin_target: f32,
     time: String,
     date: String,
 
     battery: Option<(u8, bool)>,
     audio: Option<(f32, bool)>,
+    output: audio::Output,
+    output_error: Option<Instant>,
+    output_open: bool,
+    output_offset: usize,
+    output_scroll_delta: i32,
+    output_height: f32,
     tab: Tab,
-    hover_since: Option<Instant>,
+    pointer: Option<(f32, f32)>,
     volume_overlay: Option<(Instant, f32)>,
     scroll_delta: i32,
     awake: bool,
@@ -113,8 +157,9 @@ struct Island {
     history_copied: Option<Instant>,
     enumerator: Option<IMMDeviceEnumerator>,
     drag: Option<IAudioEndpointVolume>,
-    pinned: bool,
-    suppress_hover: bool,
+    expanded: bool,
+    dismiss_on_leave: bool,
+    far_since: Option<Instant>,
     files: VecDeque<FileTile>,
     screenshots: shelf::Watch,
     media: media::Feed,
@@ -128,11 +173,10 @@ struct Island {
     fading_tile: Option<PathBuf>,
     fade_level: f32,
     press: Option<Press>,
-    queued_drag: Option<PathBuf>,
+    queued_drag: Option<DragItem>,
     outgoing: bool,
-    own_clipboard: u32,
+    clipboard_seen: u32,
     idle_level: f32,
-    playback_level: f32,
     equalizer: bool,
     phase: f32,
     manually_hidden: bool,
@@ -150,18 +194,36 @@ struct Island {
 impl Island {
     unsafe fn new(hwnd: HWND) -> Option<Self> {
         let (surface, monitor, origin, scale) = unsafe { placement(hwnd) }?;
+        let mut foreground = foreground::Foreground::default();
+        let active = foreground.read(hwnd, &monitor);
         let mut island = Self {
             surface,
             monitor,
             origin,
             scale,
+            position: position::Position::new((monitor.right - monitor.left) as f32 / scale),
+            mascot: Mascot::new(),
+            file_near: false,
+            foreground,
+            game_hidden: active.game,
+            game_ended_since: None,
+            covered: active.covered,
+            uncovered_since: None,
+            thin: 0.0,
+            thin_target: 0.0,
             time: String::new(),
             date: String::new(),
 
             battery: None,
             audio: None,
-            tab: Tab::Hub,
-            hover_since: None,
+            output: audio::Output::default(),
+            output_error: None,
+            output_open: false,
+            output_offset: 0,
+            output_scroll_delta: 0,
+            output_height: 0.0,
+            tab: Tab::Media,
+            pointer: None,
             volume_overlay: None,
             scroll_delta: 0,
             awake: false,
@@ -179,8 +241,9 @@ impl Island {
             history_copied: None,
             enumerator: unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok(),
             drag: None,
-            pinned: false,
-            suppress_hover: false,
+            expanded: false,
+            dismiss_on_leave: false,
+            far_since: None,
             files: VecDeque::new(),
             screenshots: shelf::Watch::start(),
             media: media::Feed::start(),
@@ -196,9 +259,8 @@ impl Island {
             press: None,
             queued_drag: None,
             outgoing: false,
-            own_clipboard: 0,
+            clipboard_seen: 0,
             idle_level: 0.0,
-            playback_level: 0.0,
             equalizer: false,
             phase: 0.0,
             manually_hidden: false,
@@ -212,6 +274,8 @@ impl Island {
             frame_pending: false,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         };
+        island.thin = unit(island.covered);
+        island.thin_target = island.thin;
         unsafe {
             island.refresh_status();
             island.refresh_power();
@@ -265,12 +329,91 @@ impl Island {
         changed
     }
 
+    fn refresh_output(&mut self) -> bool {
+        let output = self
+            .enumerator
+            .as_ref()
+            .map(|enumerator| audio::output(enumerator, self.output_open))
+            .unwrap_or_default();
+        let changed = self.output != output;
+        self.output = output;
+        if self.output_open && self.output.devices.is_empty() {
+            self.output_open = false;
+        }
+        self.output_offset = self
+            .output_offset
+            .min(self.output.devices.len().saturating_sub(self.output_rows()));
+        changed
+    }
+
+    fn output_rows(&self) -> usize {
+        if !self.output_open {
+            return 0;
+        }
+        let monitor_height = (self.monitor.bottom - self.monitor.top) as f32 / self.scale;
+        let capacity = ((monitor_height - OPEN_HEIGHT) / OUTPUT_ROW_HEIGHT)
+            .floor()
+            .max(1.0) as usize;
+        self.output.devices.len().min(OUTPUT_ROWS).min(capacity)
+    }
+
+    fn output_target_height(&self) -> f32 {
+        self.output_rows() as f32 * OUTPUT_ROW_HEIGHT
+    }
+
+    fn output_wheel_at(&self, x: i32, y: i32) -> bool {
+        let rows = self.output_rows();
+        rows > 0
+            && rows < self.output.devices.len()
+            && self.panel_hit(x, y)
+            && output_row_at(
+                self.notch()
+                    .local_x((x - self.origin.x) as f32 / self.scale),
+                (y - self.monitor.top) as f32 / self.scale,
+                rows,
+            )
+            .is_some()
+    }
+
+    fn scroll_output(&mut self, delta: i32) -> bool {
+        let rows = self.output_rows();
+        if rows == 0 {
+            return false;
+        }
+        self.output_scroll_delta += delta;
+        let steps = self.output_scroll_delta / 120;
+        self.output_scroll_delta %= 120;
+        let max = self.output.devices.len() - rows;
+        let next = (self.output_offset as i64 - i64::from(steps)).clamp(0, max as i64) as usize;
+        let changed = next != self.output_offset;
+        self.output_offset = next;
+        changed
+    }
+
     fn playing(&self) -> bool {
         self.track.as_ref().is_some_and(|track| track.playing)
     }
 
-    fn dimensions(&self) -> (f32, f32) {
-        dimensions(self.opening, self.idle_level)
+    fn notch(&self) -> Notch {
+        Notch {
+            center: self.position.center,
+            stretch: self.position.stretch(),
+            thin: self.thin,
+            scale: self.scale,
+            extra_height: self.output_height,
+        }
+    }
+
+    fn panel_hit(&self, x: i32, y: i32) -> bool {
+        let (width, height) = self.notch().dimensions(self.opening, self.idle_level);
+        let left = x - self.origin.x;
+        let top = y - self.origin.y;
+        let local_x = self.notch().local_x(left as f32 / self.scale);
+        self.visible
+            && (local_x - WIDTH * 0.5).abs() <= width * 0.5
+            && y >= self.monitor.top
+            && top as f32 <= height * self.scale + TOP_OVERDRAW as f32
+            && self.surface.hit(left, top)
     }
 
     fn idle_target(&self) -> f32 {
@@ -284,10 +427,6 @@ impl Island {
             0.0
         }
     }
-    fn playback_target(&self) -> f32 {
-        if self.playing() { 1.0 } else { 0.0 }
-    }
-
     unsafe fn draw(&self, hwnd: HWND) -> bool {
         let timer = self.timer.text();
         let history = self
@@ -341,14 +480,20 @@ impl Island {
                         timer: &timer,
                         preset: self.timer.preset,
                         running: self.timer.running(),
-                        history: &history,
-                        copied: self.history_copied.is_some(),
+                        remaining_fraction: self.timer.remaining_fraction(),
                     },
+                    history: &history,
+                    history_copied: self.history_copied.is_some(),
+                    pointer: self.pointer,
                     volume_feedback: self.volume_overlay.map(|(_, value)| value),
                     time: &self.time,
                     date: &self.date,
                     battery: self.battery,
                     audio: self.audio,
+                    output: &self.output,
+                    output_error: self.output_error.is_some(),
+                    output_offset: self.output_offset,
+                    output_rows: self.output_rows(),
                     track: self.track.as_ref(),
                     cover: self.cover.as_ref(),
                     toast,
@@ -359,8 +504,11 @@ impl Island {
                     copied: self.copied.is_some(),
                     opening: self.opening,
                     idle_level: self.idle_level,
-                    playback_level: self.playback_level,
                     phase: self.phase,
+                    notch: self.notch(),
+                    anchors: self.position.anchors(),
+                    guides: self.position.guides,
+                    eyes: self.mascot.enabled.then_some(self.mascot.eyes),
                 },
             )
         }
@@ -372,16 +520,36 @@ impl Island {
         path: PathBuf,
         bytes: Option<Vec<u8>>,
         screenshot: bool,
-    ) {
+    ) -> bool {
+        let (preview, fingerprint) = match bytes.as_deref() {
+            Some(bytes) if screenshot => {
+                let encoded = BuildHasherDefault::<DefaultHasher>::default().hash_one(bytes);
+                let (preview, pixels) = unsafe { Image::screenshot(bytes) }
+                    .map_or((None, None), |(image, pixels)| (Some(image), pixels));
+                (preview, Some(ScreenshotIdentity { encoded, pixels }))
+            }
+            Some(bytes) => (unsafe { Image::file_preview(bytes) }, None),
+            None => (None, None),
+        };
+        let matches = |tile: &FileTile| {
+            tile.screenshot
+                .zip(fingerprint)
+                .is_some_and(|(previous, incoming)| previous.matches(incoming))
+        };
+        if self
+            .files
+            .iter()
+            .any(|tile| tile.path != path && matches(tile) && tile.path.is_file())
+        {
+            return false;
+        }
         let name = path
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let preview = bytes
-            .as_deref()
-            .and_then(|bytes| unsafe { Image::from_bytes(bytes) });
-        self.files.retain(|tile| tile.path != path);
+        self.files
+            .retain(|tile| tile.path != path && !matches(tile));
         let kind = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -395,20 +563,33 @@ impl Island {
             name,
             preview,
             kind,
+            screenshot: fingerprint,
         });
         self.files.truncate(shelf::CAPACITY);
         if screenshot {
+            self.mascot.react(Reaction::Toast);
             self.toast = Some((Instant::now() + Duration::from_millis(2500), path));
             unsafe {
                 SetTimer(hwnd, TOAST_TIMER, 2500, None);
             }
         }
+        true
     }
 
     unsafe fn refresh_feeds(&mut self, hwnd: HWND) -> bool {
         let mut changed = false;
         let next = self.media.tracks.try_iter().last();
         if let Some(next) = next {
+            if let Some(track) = &next
+                && track.playing
+                && !self.track.as_ref().is_some_and(|previous| {
+                    previous.playing
+                        && previous.source == track.source
+                        && previous.title == track.title
+                })
+            {
+                self.mascot.react(Reaction::Media);
+            }
             if next.as_ref().and_then(|track| track.cover.as_ref())
                 != self.track.as_ref().and_then(|track| track.cover.as_ref())
             {
@@ -421,10 +602,7 @@ impl Island {
             changed = true;
         }
         while let Ok((path, bytes)) = self.screenshots.screenshots.try_recv() {
-            unsafe {
-                self.insert(hwnd, path, bytes, true);
-            }
-            changed = true;
+            changed |= unsafe { self.insert(hwnd, path, bytes, true) };
         }
         changed
     }
@@ -432,11 +610,13 @@ impl Island {
     unsafe fn sync_equalizer(&mut self, hwnd: HWND) {
         let wanted = self.visible
             && self.motion
+            && (!self.mascot.enabled || self.mascot.sleeping)
             && self.playing()
             && self.toast.is_none()
             && self.volume_overlay.is_none()
             && !self.timer.running()
             && self.target == 0.0;
+        let wanted = wanted && self.thin_target == 0.0 && !self.position.held();
         if self.equalizer != wanted {
             self.equalizer = wanted;
             unsafe {
@@ -450,31 +630,39 @@ impl Island {
     }
 
     unsafe fn refresh_visibility(&mut self, hwnd: HWND) -> bool {
-        let wanted = !self.manually_hidden && !unsafe { fullscreen(hwnd, &self.monitor) };
+        let wanted = !self.manually_hidden && !self.game_hidden;
         if wanted == self.visible {
             return true;
         }
         if wanted {
+            self.thin = unit(self.covered);
+            self.thin_target = self.thin;
             if !unsafe { self.draw(hwnd) } {
                 return false;
             }
             self.visible = true;
             unsafe {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetCoalescableTimer(hwnd, POINTER, 80, None, 10);
                 self.aim(hwnd);
             }
         } else {
             self.visible = false;
-            self.pinned = false;
-            self.hover_since = None;
+            self.file_near = false;
+            self.output_open = false;
+            self.output_height = 0.0;
+            self.position
+                .resize((self.monitor.right - self.monitor.left) as f32 / self.scale);
+            self.expanded = false;
+            self.dismiss_on_leave = false;
+            self.far_since = None;
             self.brightness_drag = false;
-            self.suppress_hover = false;
             self.drag = None;
             self.press = None;
+            self.queued_drag = None;
             self.receiving = false;
             self.receiving_level = 0.0;
             self.hovered = None;
+            self.pointer = None;
             self.fade_level = 0.0;
             self.fading_tile = None;
             self.frame = None;
@@ -485,8 +673,6 @@ impl Island {
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
-                KillTimer(hwnd, POINTER);
-
                 ShowWindow(hwnd, SW_HIDE);
                 self.sync_equalizer(hwnd);
             }
@@ -494,84 +680,173 @@ impl Island {
         true
     }
 
+    fn refresh_foreground(&mut self, hwnd: HWND) {
+        let active = self.foreground.read(hwnd, &self.monitor);
+        keep_until_stable(&mut self.covered, &mut self.uncovered_since, active.covered);
+        keep_until_stable(
+            &mut self.game_hidden,
+            &mut self.game_ended_since,
+            active.game,
+        );
+    }
+
     unsafe fn aim(&mut self, hwnd: HWND) {
         let mut cursor = POINT::default();
         let previous_hover = self.hovered;
+        let previous_pointer = self.pointer;
         self.hovered = None;
+        self.pointer = None;
         let mut file_near = false;
-        let hovering = if unsafe { GetCursorPos(&mut cursor) } != 0 {
-            let (width, height) = self.dimensions();
-            let x = (cursor.x - self.origin.x) as f32 / self.scale;
+        let has_cursor = unsafe { GetCursorPos(&mut cursor) } != 0;
+        let over_compact = if has_cursor {
+            let notch = self.notch();
+            let x = notch.local_x((cursor.x - self.origin.x) as f32 / self.scale);
             let y = (cursor.y - self.origin.y - TOP_OVERDRAW) as f32 / self.scale;
-            if self.tab == Tab::Hub && self.opening >= 0.96 {
-                self.hovered = tile_at(x, y, self.files.len()).map(|hit| hit.0);
+            if self.opening >= 0.96 && self.thin == 0.0 && self.panel_hit(cursor.x, cursor.y) {
+                self.pointer = Some((x, y));
+                if self.tab == Tab::Shelf {
+                    self.hovered = tile_at(x, y, self.files.len()).map(|hit| hit.0);
+                }
             }
             let dx = (x - WIDTH * 0.5).abs();
-            let margin = if self.target > 0.0 { 8.0 } else { 0.0 };
             file_near = !self.outgoing
                 && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0
                 && dx < 120.0
                 && (0.0..=36.0).contains(&y)
                 && self.press.is_none()
                 && self.drag.is_none()
-                && !self.brightness_drag;
-            dx <= width * 0.5 + margin && (0.0..=height + margin).contains(&y)
+                && !self.brightness_drag
+                && !self.position.held();
+            if self.thin_target > 0.0 {
+                // Use the tongue as the entry zone, even during its animation.
+                let tongue = Notch { thin: 1.0, ..notch };
+                let (width, height) = tongue.dimensions(0.0, 0.0);
+                dx <= width * 0.5
+                    && (0.0..=height).contains(&y)
+                    && self.panel_hit(cursor.x, cursor.y)
+            } else {
+                let compact = Notch { thin: 0.0, ..notch };
+                let (width, height) = compact.dimensions(0.0, self.idle_level);
+                dx <= width * 0.5 && (0.0..=height + 2.0).contains(&y)
+            }
         } else {
             false
         };
-        if !hovering {
-            self.hover_since = None;
-            self.suppress_hover = false;
-        }
-        let hover_open = hovering
-            && !self.suppress_hover
-            && self.hover_since.get_or_insert_with(Instant::now).elapsed() >= HOVER_DELAY;
-        if file_near && self.target == 0.0 && !self.suppress_hover {
-            self.tab = Tab::Hub;
-        }
-        let open = self.pinned
-            || self.receiving
+        let interacting = self.receiving
             || self.outgoing
             || self.press.is_some()
             || self.drag.is_some()
-            || self.brightness_drag
-            || hover_open
-            || (file_near && !self.suppress_hover);
-        let target = if open { 1.0 } else { 0.0 };
+            || self.brightness_drag;
+        let far_below = has_cursor
+            && (cursor.y - self.monitor.top) as f32 / self.scale
+                > OPEN_HEIGHT + self.output_height.max(self.output_target_height()) + 36.0;
+        if self.expanded
+            && !self.dismiss_on_leave
+            && has_cursor
+            && self.panel_hit(cursor.x, cursor.y)
+        {
+            self.dismiss_on_leave = true;
+        }
+        if self.expanded
+            && self.dismiss_on_leave
+            && far_below
+            && !interacting
+            && !self.position.held()
+        {
+            if self.far_since.get_or_insert_with(Instant::now).elapsed() >= FAR_DISMISS_DELAY {
+                self.expanded = false;
+                self.far_since = None;
+            }
+        } else {
+            self.far_since = None;
+        }
+        let open = self.expanded || interacting;
+        if !open || self.tab != Tab::Media {
+            self.output_open = false;
+        }
+        let target = if self.position.held() {
+            self.target
+        } else {
+            unit(open)
+        };
         if target != self.target && open {
             unsafe { self.refresh_audio() };
             if self.tab == Tab::Remote {
                 self.refresh_remote();
+            } else if self.tab == Tab::Media {
+                self.refresh_output();
             }
         }
         self.target = target;
+        self.file_near = file_near;
+        self.thin_target =
+            unit(self.covered && !open && !over_compact && !file_near && !self.position.held());
         unsafe {
             self.sync_equalizer(hwnd);
         }
         let idle = self.idle_target();
-        let playback = self.playback_target();
-        let shape_changed =
-            self.opening != target || self.idle_level != idle || self.playback_level != playback;
+        let output_height = self.output_target_height();
+        let shape_changed = self.opening != target
+            || self.idle_level != idle
+            || self.thin != self.thin_target
+            || self.output_height != output_height;
         if !self.motion && shape_changed {
             self.opening = target;
             self.idle_level = idle;
-            self.playback_level = playback;
+            self.thin = self.thin_target;
+            self.output_height = output_height;
             self.velocity = 0.0;
         }
         let effects =
             self.receiving_level != unit(self.receiving) || self.fade_level != unit(self.outgoing);
-        if self.frame.is_none() && ((self.motion && shape_changed) || effects) && self.visible {
+        let now = Instant::now();
+        let previous_eyes = self.mascot.eyes;
+        let eyes_moving = self.update_eyes(has_cursor.then_some(cursor), now, 0.0);
+        let hover_changed = previous_hover != self.hovered || previous_pointer != self.pointer;
+        if self.frame.is_none()
+            && ((self.motion && shape_changed)
+                || effects
+                || eyes_moving
+                || hover_changed
+                || self.position.held()
+                || self.position.animating())
+            && self.visible
+        {
             if self.motion {
                 self.velocity = (target - self.opening) * 5.0;
             }
-            self.frame = Some(Instant::now());
+            self.frame = Some(now);
             self.request_frame();
         }
-        if previous_hover != self.hovered || (!self.motion && shape_changed) {
+        if !self.motion && (shape_changed || previous_eyes != self.mascot.eyes) {
             unsafe {
                 self.draw(hwnd);
             }
         }
+    }
+
+    fn update_eyes(&mut self, cursor: Option<POINT>, now: Instant, dt: f32) -> bool {
+        if !self.visible || !self.mascot.enabled || (self.thin_target == 1.0 && self.thin >= 0.4) {
+            return false;
+        }
+        let notch = self.notch();
+        let offset = cursor.map(|cursor| {
+            let x = notch.local_x((cursor.x - self.origin.x) as f32 / self.scale);
+            let y = (cursor.y - self.monitor.top) as f32 / self.scale;
+            (x - Eyes::center(self.opening, self.idle_level), y - 16.0)
+        });
+        self.mascot.update(
+            now,
+            dt,
+            self.motion,
+            mascot::Input {
+                offset,
+                file: self.receiving || self.file_near,
+                drag_speed: self.position.drag_speed(),
+                low_battery: self.battery.is_some_and(|(level, _)| level < 15),
+                music_phase: self.playing().then_some(self.phase),
+            },
+        )
     }
 
     fn request_frame(&mut self) {
@@ -588,6 +863,16 @@ impl Island {
         let dt = now.duration_since(previous).as_secs_f32().min(0.10);
         self.frame = Some(now);
 
+        if self.position.held() {
+            if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0 {
+                unsafe { self.release(hwnd) };
+            } else {
+                self.update_position();
+            }
+        }
+        self.position.step(dt, self.motion);
+        self.thin = approach(self.thin, self.thin_target, dt);
+
         // Critically damped spring. Preserve velocity when the pointer
         // reverses the target so the silhouette changes direction smoothly.
         const SPEED: f32 = 22.0;
@@ -598,9 +883,12 @@ impl Island {
         self.velocity = (self.velocity - SPEED * impulse * dt) * decay;
         self.opening = (self.target + next).clamp(0.0, 1.0);
         let idle = self.idle_target();
-        let playback = self.playback_target();
         self.idle_level = approach(self.idle_level, idle, dt);
-        self.playback_level = approach(self.playback_level, playback, dt);
+        let output_height = self.output_target_height();
+        self.output_height = approach(self.output_height, output_height, dt);
+        if self.mascot.enabled && self.playing() {
+            self.phase = (self.phase + dt * 8.6) % std::f32::consts::TAU;
+        }
         let shape_done = next.abs() < 0.002 && self.velocity.abs() < 0.05;
         if shape_done {
             self.opening = self.target;
@@ -610,12 +898,19 @@ impl Island {
         let fade = unit(self.outgoing);
         self.receiving_level = approach(self.receiving_level, receive, dt);
         self.fade_level = approach(self.fade_level, fade, dt);
+        let mut cursor = POINT::default();
+        let has_cursor = self.mascot.enabled && unsafe { GetCursorPos(&mut cursor) } != 0;
+        let eyes_moving = self.update_eyes(has_cursor.then_some(cursor), now, dt);
         if fade == 0.0 && self.fade_level == 0.0 {
             self.fading_tile = None;
         }
         if shape_done
+            && !eyes_moving
+            && self.thin == self.thin_target
+            && !self.position.held()
+            && !self.position.animating()
             && self.idle_level == idle
-            && self.playback_level == playback
+            && self.output_height == output_height
             && self.receiving_level == receive
             && self.fade_level == fade
         {
@@ -624,6 +919,21 @@ impl Island {
         unsafe { self.draw(hwnd) };
         if self.frame.is_some() {
             self.request_frame();
+        }
+    }
+
+    fn update_position(&mut self) {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+            match self.position.update(
+                (cursor.x - self.origin.x) as f32 / self.scale,
+                (cursor.y - self.monitor.top) as f32 / self.scale,
+                unsafe { GetAsyncKeyState(VK_MENU as i32) } < 0,
+            ) {
+                position::DragMotion::Snap => self.mascot.react(Reaction::Snap),
+                position::DragMotion::Shake => self.mascot.react(Reaction::Dizzy),
+                position::DragMotion::None => {}
+            }
         }
     }
     unsafe fn microphone(&self) -> Option<IAudioEndpointVolume> {
@@ -711,7 +1021,7 @@ impl Island {
 
     unsafe fn set_volume(&mut self, x: f32) {
         if let Some(endpoint) = self.drag.clone() {
-            let (left, width, _) = volume_track(self.tab, self.playback_level);
+            let (left, width, _) = volume_track(self.tab);
             unsafe {
                 self.apply_volume(&endpoint, ((x - left) / width).clamp(0.0, 1.0), true);
             }
@@ -738,7 +1048,6 @@ impl Island {
         if !self.wheel_ready() {
             return;
         }
-        self.suppress_hover = true;
         self.scroll_delta += delta;
         let steps = self.scroll_delta / 120;
         self.scroll_delta %= 120;
@@ -769,7 +1078,9 @@ impl Island {
 
     fn wheel_ready(&self) -> bool {
         self.visible
-            && !self.pinned
+            && self.thin_target == 0.0
+            && !self.position.held()
+            && self.target == 0.0
             && !self.receiving
             && !self.outgoing
             && self.drag.is_none()
@@ -777,39 +1088,39 @@ impl Island {
     }
 
     fn wheel_at(&self, x: i32, y: i32) -> bool {
-        let (width, height) = dimensions(0.0, self.idle_level);
-        let x = x - self.origin.x;
-        let y = y - self.origin.y;
-        let centered = (x as f32 / self.scale - WIDTH * 0.5).abs() <= width * 0.5;
+        let notch = self.notch();
+        let (width, height) = notch.dimensions(0.0, self.idle_level);
+        let local_x = notch.local_x((x - self.origin.x) as f32 / self.scale);
         self.wheel_ready()
-            && centered
-            && (0.0..=height + TOP_OVERDRAW as f32 / self.scale).contains(&(y as f32 / self.scale))
-            && self.surface.hit(x, y)
+            && (local_x - WIDTH * 0.5).abs() <= width * 0.5
+            && (y - self.monitor.top) as f32 <= height * self.scale
+            && self.panel_hit(x, y)
     }
 
-    unsafe fn click(&mut self, hwnd: HWND, x: f32, y: f32) {
-        if self.opening < 0.96 {
-            self.pinned = !self.pinned;
-            self.suppress_hover = !self.pinned;
-        } else if let Some(tab) = tab_at(x, y) {
+    unsafe fn click(&mut self, hwnd: HWND, pointer: f32, x: f32, y: f32) {
+        let expanded = self.opening >= 0.96 && self.thin == 0.0;
+        if let Some(tab) = expanded.then(|| tab_at(x, y)).flatten() {
             if self.tab != tab && tab == Tab::Remote {
                 self.refresh_remote();
+            } else if self.tab != tab && tab == Tab::Media {
+                self.refresh_output();
             }
             self.tab = tab;
         } else if y < 35.0 {
-            self.pinned = !self.pinned;
-            self.suppress_hover = !self.pinned;
-        } else {
+            self.position.begin(pointer, y);
+            unsafe { SetCapture(hwnd) };
+        } else if expanded {
             match self.tab {
-                Tab::Hub => unsafe {
-                    self.click_hub(hwnd, x, y);
+                Tab::Media => unsafe {
+                    self.click_media(hwnd, x, y);
+                },
+                Tab::Shelf => unsafe {
+                    self.click_shelf(hwnd, x, y);
                 },
                 Tab::Remote => unsafe {
                     self.click_remote(hwnd, x, y);
                 },
-                Tab::Focus => unsafe {
-                    self.click_focus(hwnd, x, y);
-                },
+                Tab::Focus => self.click_focus(x, y),
             }
         }
         unsafe {
@@ -828,27 +1139,61 @@ impl Island {
         }
     }
 
-    unsafe fn click_hub(&mut self, hwnd: HWND, x: f32, y: f32) {
-        let (left, width, volume) = volume_track(self.tab, self.playback_level);
-        if (volume - 10.0..=volume + 10.0).contains(&y) && x < 252.0 {
-            if (left - 5.0..=left + width + 5.0).contains(&x) {
-                unsafe {
-                    self.start_volume(hwnd, x);
-                }
-            } else if (27.0..=51.0).contains(&x) {
-                if let Some(endpoint) = unsafe { self.endpoint() } {
-                    if let Ok(muted) = unsafe { endpoint.GetMute() } {
-                        let _ = unsafe { endpoint.SetMute(!muted.as_bool(), null()) };
-                    }
-                }
-                unsafe {
-                    self.refresh_audio();
-                }
-            }
-        } else if !self.receiving
-            && (41.0..=62.0).contains(&y)
-            && (SHELF_CLEAR_X..=551.0).contains(&x)
+    unsafe fn click_media(&mut self, hwnd: HWND, x: f32, y: f32) {
+        let (left, width, volume) = volume_track(Tab::Media);
+        if (volume - 10.0..=volume + 10.0).contains(&y)
+            && (left - 5.0..=left + width + 5.0).contains(&x)
         {
+            unsafe { self.start_volume(hwnd, x) };
+        } else if mute_at(x, y) {
+            if let Some(endpoint) = unsafe { self.endpoint() }
+                && let Ok(muted) = unsafe { endpoint.GetMute() }
+            {
+                let _ = unsafe { endpoint.SetMute(!muted.as_bool(), null()) };
+                unsafe { self.refresh_audio() };
+            }
+        } else if output_at(x, y) && self.output.available {
+            self.output_open = !self.output_open;
+            self.output_offset = 0;
+            self.output_scroll_delta = 0;
+            self.output_error = None;
+            self.refresh_output();
+            let rows = self.output_rows();
+            if rows > 0
+                && let Some(current) = self.output.current.as_deref()
+            {
+                let index = self
+                    .output
+                    .devices
+                    .iter()
+                    .position(|device| device.id == current)
+                    .unwrap_or(0);
+                self.output_offset = index.saturating_sub(rows - 1);
+            }
+        } else if let Some(row) = output_row_at(x, y, self.output_rows())
+            && let Some(device) = self.output.devices.get(self.output_offset + row)
+        {
+            let switched = self.output.current.as_deref() == Some(&device.id)
+                || self
+                    .enumerator
+                    .as_ref()
+                    .and_then(|enumerator| audio::select(enumerator, &device.id))
+                    .is_some();
+            self.output_error = (!switched).then(|| Instant::now() + Duration::from_secs(2));
+            if switched {
+                self.output_open = false;
+                unsafe { self.refresh_audio() };
+            }
+            self.refresh_output();
+        } else if self.track.is_some()
+            && let Some(command) = media_at(x, y)
+        {
+            let _ = self.media.commands.send(command);
+        }
+    }
+
+    unsafe fn click_shelf(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if !self.receiving && !self.files.is_empty() && shelf_clear_at(x, y) {
             self.files.clear();
             self.toast = None;
             self.copied = None;
@@ -861,7 +1206,7 @@ impl Island {
                 self.hovered = None;
             } else if let Some(file) = self.files.get(tile) {
                 self.press = Some(Press {
-                    path: file.path.clone(),
+                    item: DragItem::File(file.path.clone()),
                     x,
                     y,
                 });
@@ -869,10 +1214,13 @@ impl Island {
                     SetCapture(hwnd);
                 }
             }
-        } else if self.track.is_some() {
-            if let Some(command) = media_at(x, y, self.playing() && self.playback_level > 0.85) {
-                let _ = self.media.commands.send(command);
-            }
+        } else if let Some(index) = history_at(x, y, self.history.len()) {
+            self.press = Some(Press {
+                item: DragItem::Text(self.history[index].text.clone()),
+                x,
+                y,
+            });
+            unsafe { SetCapture(hwnd) };
         }
     }
 
@@ -900,7 +1248,7 @@ impl Island {
         }
     }
 
-    unsafe fn click_focus(&mut self, hwnd: HWND, x: f32, y: f32) {
+    fn click_focus(&mut self, x: f32, y: f32) {
         if let Some(preset) = preset_at(x, y) {
             self.timer.set(preset);
         } else if let Some(start) = focus_action(x, y) {
@@ -908,17 +1256,6 @@ impl Island {
                 self.timer.toggle();
             } else {
                 self.timer.reset();
-            }
-        } else if let Some(index) = history_at(x, y, self.history.len()) {
-            if unsafe { focus::copy(hwnd, &self.history[index].text) } {
-                if let Some(entry) = self.history.remove(index) {
-                    self.history.push_front(entry);
-                }
-                self.own_clipboard = unsafe { GetClipboardSequenceNumber() };
-                self.history_copied = Some(Instant::now() + Duration::from_secs(1));
-                unsafe {
-                    SetTimer(hwnd, COPY_TIMER, 1000, None);
-                }
             }
         }
     }
@@ -929,7 +1266,7 @@ impl Island {
             .as_ref()
             .is_some_and(|press| (x - press.x).hypot(y - press.y) >= 5.0)
         {
-            self.queued_drag = self.press.take().map(|press| press.path);
+            self.queued_drag = self.press.take().map(|press| press.item);
             unsafe {
                 PostMessageW(hwnd, DRAG_OUT, 0, 0);
             }
@@ -937,10 +1274,29 @@ impl Island {
     }
 
     unsafe fn release(&mut self, hwnd: HWND) {
+        if self.position.held() {
+            self.update_position();
+            if self.position.finish() {
+                self.expanded = !self.expanded;
+                self.dismiss_on_leave = self.expanded;
+                self.far_since = None;
+            }
+        }
         if let Some(press) = self.press.take() {
-            if unsafe { shelf::copy(hwnd, &press.path) } {
-                self.own_clipboard = unsafe { GetClipboardSequenceNumber() };
-                self.copied = Some((Instant::now() + Duration::from_secs(1), press.path));
+            let copied = match &press.item {
+                DragItem::File(path) => unsafe { shelf::copy(hwnd, path) },
+                DragItem::Text(text) => unsafe { focus::copy(hwnd, text) },
+            };
+            if copied {
+                self.clipboard_seen = unsafe { GetClipboardSequenceNumber() };
+                let until = Instant::now() + Duration::from_secs(1);
+                match press.item {
+                    DragItem::File(path) => self.copied = Some((until, path)),
+                    DragItem::Text(text) => {
+                        focus::remember(&mut self.history, text);
+                        self.history_copied = Some(until);
+                    }
+                }
                 unsafe {
                     SetTimer(hwnd, COPY_TIMER, 1000, None);
                 }
@@ -964,6 +1320,30 @@ fn unit(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
 }
 
+fn keep_until_stable(active: &mut bool, inactive_since: &mut Option<Instant>, observed: bool) {
+    if observed {
+        *active = true;
+        *inactive_since = None;
+    } else if *active
+        && inactive_since.get_or_insert_with(Instant::now).elapsed() >= COVER_RELEASE_DELAY
+    {
+        // Foreground and fullscreen transitions can briefly report an intermediate window.
+        *active = false;
+        *inactive_since = None;
+    }
+}
+
+fn user_idle() -> bool {
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        GetLastInputInfo(&mut input) != 0
+            && (GetTickCount().wrapping_sub(input.dwTime) as i32) >= 180_000
+    }
+}
+
 fn approach(value: f32, target: f32, dt: f32) -> f32 {
     if (value - target).abs() < 0.006 {
         target
@@ -985,7 +1365,7 @@ fn hit_test(x: i32, y: i32) -> Option<bool> {
     APP.with(|state| {
         let state = state.try_borrow().ok()?;
         let app = state.as_ref()?;
-        Some(app.visible && app.surface.hit(x - app.origin.x, y - app.origin.y))
+        Some(app.panel_hit(x, y))
     })
 }
 
@@ -993,35 +1373,36 @@ fn drag_in_area(x: i32, y: i32) -> bool {
     hit_test(x, y).unwrap_or(false)
 }
 
-unsafe extern "system" fn wheel_hook(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
+unsafe extern "system" fn mouse_hook(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
     unsafe {
-        if code >= 0 && event == WM_MOUSEWHEEL as usize && data != 0 {
-            // Only consume wheel events on the visible pixels of the collapsed notch.
+        if code == HC_ACTION as i32 && data != 0 {
+            let message = event as u32;
             let mouse = &*(data as *const MSLLHOOKSTRUCT);
-            let ready = APP.with(|state| {
-                state
-                    .try_borrow()
-                    .ok()
-                    .and_then(|state| {
-                        Some(
-                            state
-                                .as_ref()
-                                .is_some_and(|app| app.wheel_at(mouse.pt.x, mouse.pt.y)),
-                        )
-                    })
-                    .unwrap_or(false)
-            });
-            if ready {
+            let action = match message {
+                WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN => APP.with(|state| {
+                    let state = state.try_borrow().ok()?;
+                    let app = state.as_ref()?;
+                    if message == WM_MOUSEWHEEL {
+                        if app.output_wheel_at(mouse.pt.x, mouse.pt.y) {
+                            Some(OUTPUT_SCROLL)
+                        } else {
+                            app.wheel_at(mouse.pt.x, mouse.pt.y).then_some(WHEEL_VOLUME)
+                        }
+                    } else {
+                        (app.expanded && !app.panel_hit(mouse.pt.x, mouse.pt.y)).then_some(DISMISS)
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(action) = action {
                 let window = FindWindowW(CLASS, null());
-                if !window.is_null()
-                    && PostMessageW(
-                        window,
-                        WHEEL_VOLUME,
-                        0,
-                        (mouse.mouseData >> 16) as i16 as LPARAM,
-                    ) != 0
-                {
-                    return 1;
+                if !window.is_null() {
+                    let sent =
+                        PostMessageW(window, action, 0, (mouse.mouseData >> 16) as i16 as LPARAM);
+                    // An outside click must still reach its original window.
+                    if matches!(action, WHEEL_VOLUME | OUTPUT_SCROLL) && sent != 0 {
+                        return 1;
+                    }
                 }
             }
         }
@@ -1038,7 +1419,7 @@ fn drag_hover(hwnd: HWND, receiving: bool) {
                 }
                 app.receiving = receiving;
                 if receiving {
-                    app.tab = Tab::Hub;
+                    app.tab = Tab::Shelf;
                 }
                 unsafe {
                     app.aim(hwnd);
@@ -1062,6 +1443,11 @@ fn drop_files(hwnd: HWND, paths: Vec<PathBuf>) {
                         app.insert(hwnd, path, preview, false);
                     }
                 }
+                app.tab = Tab::Shelf;
+                app.expanded = true;
+                app.dismiss_on_leave = true;
+                app.far_since = None;
+                app.mascot.react(Reaction::Drop);
                 unsafe {
                     app.aim(hwnd);
                     app.draw(hwnd);
@@ -1072,25 +1458,31 @@ fn drop_files(hwnd: HWND, paths: Vec<PathBuf>) {
 }
 
 unsafe fn drag_out(hwnd: HWND) {
-    let path = APP.with(|state| {
+    let item = APP.with(|state| {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
-        let path = app.queued_drag.take()?;
+        let item = app.queued_drag.take()?;
         app.outgoing = true;
-        app.fading_tile = Some(path.clone());
+        app.fading_tile = match &item {
+            DragItem::File(path) => Some(path.clone()),
+            DragItem::Text(_) => None,
+        };
         unsafe {
             app.aim(hwnd);
             app.draw(hwnd);
         }
-        Some(path)
+        Some(item)
     });
-    if let Some(path) = path {
+    if let Some(item) = item {
         unsafe {
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
             if GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
-                shelf::drag_out(&path);
+                match item {
+                    DragItem::File(path) => shelf::drag_out(&path),
+                    DragItem::Text(text) => shelf::drag_text(&text),
+                }
             }
         }
         APP.with(|state| {
@@ -1130,47 +1522,11 @@ unsafe fn placement(hwnd: HWND) -> Option<(Surface, RECT, POINT, f32)> {
         }
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let origin = POINT {
-            x: (info.rcMonitor.left + info.rcMonitor.right - (WIDTH * scale).ceil() as i32) / 2,
+            x: info.rcMonitor.left,
             y: info.rcMonitor.top - TOP_OVERDRAW,
         };
-        Some((Surface::new(scale)?, info.rcMonitor, origin, scale))
-    }
-}
-
-unsafe fn fullscreen(island: HWND, monitor: &RECT) -> bool {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || hwnd == island || hwnd == GetShellWindow() || IsIconic(hwnd) != 0 {
-            return false;
-        }
-        let mut name = [0u16; 32];
-        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
-        if matches!(
-            String::from_utf16_lossy(&name[..len]).as_str(),
-            "Progman" | "WorkerW"
-        ) {
-            return false;
-        }
-        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)
-            != MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
-        {
-            return false;
-        }
-        let mut bounds = RECT::default();
-        let measured = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&mut bounds as *mut RECT).cast(),
-            size_of::<RECT>() as u32,
-        ) >= 0
-            || GetWindowRect(hwnd, &mut bounds) != 0;
-        measured
-            && bounds.left <= monitor.left
-            && bounds.top <= monitor.top
-            && bounds.right >= monitor.right
-            && bounds.bottom >= monitor.bottom
-            && (IsZoomed(hwnd) == 0
-                || GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION)
+        let width = info.rcMonitor.right - info.rcMonitor.left;
+        Some((Surface::new(scale, width)?, info.rcMonitor, origin, scale))
     }
 }
 
@@ -1228,6 +1584,17 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
             3,
             w!("Автозапуск с Windows"),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if app.mascot.enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            4,
+            w!("Живые эмоции"),
+        );
         AppendMenuW(menu, MF_STRING, 2, w!("Выход"));
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
@@ -1261,6 +1628,19 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
                     );
                 }
             }
+            4 => {
+                if app.mascot.toggle().is_err() {
+                    MessageBoxW(
+                        hwnd,
+                        w!("Не удалось сохранить настройку эмоций."),
+                        NAME,
+                        MB_OK | MB_ICONERROR,
+                    );
+                } else if app.visible {
+                    app.aim(hwnd);
+                    app.draw(hwnd);
+                }
+            }
             _ => {}
         }
     }
@@ -1275,6 +1655,7 @@ unsafe extern "system" fn window(
     unsafe {
         match message {
             WM_DESTROY => {
+                UnregisterHotKey(hwnd, TOGGLE_HOTKEY);
                 shelf::revoke(hwnd);
                 RemoveClipboardFormatListener(hwnd);
                 controls::keep_awake(false);
@@ -1314,13 +1695,24 @@ unsafe extern "system" fn window(
             let Some(app) = state.as_mut() else {
                 return false;
             };
-            let x = (lparam as i16) as f32 / app.scale;
+            let pointer = (lparam as i16) as f32 / app.scale;
+            let x = app.notch().local_x(pointer);
             let y = (((lparam >> 16) as i16) as i32 - TOP_OVERDRAW) as f32 / app.scale;
             match (message, wparam) {
                 (WM_TIMER, STATUS) => {
                     let mut changed = app.refresh_status();
                     changed |= app.refresh_feeds(hwnd);
+                    let timer_was_running = app.timer.running();
                     changed |= app.timer.tick();
+                    if timer_was_running && !app.timer.running() {
+                        app.mascot.react(Reaction::Timer);
+                        changed = true;
+                    }
+                    if app.visible && app.mascot.enabled {
+                        let sleeping = user_idle();
+                        changed |= sleeping != app.mascot.sleeping;
+                        app.mascot.sleeping = sleeping;
+                    }
                     if let Some(value) = app.brightness.changes.try_iter().last() {
                         if !app.brightness_drag {
                             app.brightness_value = value;
@@ -1335,13 +1727,32 @@ unsafe extern "system" fn window(
                     if app.target > 0.0 && app.drag.is_none() {
                         changed |= app.refresh_audio();
                     }
+                    if app.visible && app.tab == Tab::Media && app.target > 0.0 {
+                        changed |= app.refresh_output();
+                        changed |= app
+                            .track
+                            .as_ref()
+                            .is_some_and(|track| track.playing && track.timeline.is_some());
+                    }
+                    if app
+                        .output_error
+                        .is_some_and(|until| Instant::now() >= until)
+                    {
+                        app.output_error = None;
+                        changed = true;
+                    }
                     if app.visible && changed {
                         app.aim(hwnd);
                         app.draw(hwnd);
                     }
                     app.refresh_visibility(hwnd);
                 }
-                (WM_TIMER, POINTER) if app.visible => {
+                (WM_TIMER, POINTER) => {
+                    app.refresh_foreground(hwnd);
+                    app.refresh_visibility(hwnd);
+                    if !app.visible {
+                        return true;
+                    }
                     if (app.drag.is_some() || app.press.is_some() || app.brightness_drag)
                         && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
                     {
@@ -1391,14 +1802,48 @@ unsafe extern "system" fn window(
                     }
                 }
                 (WHEEL_VOLUME, _) => app.wheel(hwnd, lparam as i32),
+                (OUTPUT_SCROLL, _) => {
+                    if app.scroll_output(lparam as i32) {
+                        app.draw(hwnd);
+                    }
+                }
+                (DISMISS, _) => {
+                    app.expanded = false;
+                    app.far_since = None;
+                    app.aim(hwnd);
+                }
+                (WM_HOTKEY, id) if id == TOGGLE_HOTKEY as usize => {
+                    app.refresh_foreground(hwnd);
+                    if !app.game_hidden {
+                        app.manually_hidden = false;
+                        app.expanded = !app.expanded;
+                        // Keyboard opening remains available until the cursor visits the panel.
+                        app.dismiss_on_leave = false;
+                        app.far_since = None;
+                    }
+                    let was_visible = app.visible;
+                    app.refresh_visibility(hwnd);
+                    if was_visible && app.visible {
+                        app.aim(hwnd);
+                    }
+                }
+                (WM_MOUSEWHEEL, _)
+                    if app.output_wheel_at(lparam as i16 as i32, (lparam >> 16) as i16 as i32) =>
+                {
+                    if app.scroll_output((wparam >> 16) as i16 as i32) {
+                        app.draw(hwnd);
+                    }
+                }
                 (WM_MOUSEWHEEL, _)
                     if app.wheel_at(lparam as i16 as i32, (lparam >> 16) as i16 as i32) =>
                 {
                     app.wheel(hwnd, (wparam >> 16) as i16 as i32)
                 }
                 (WM_TIMER, EQ_TIMER) if app.visible => {
-                    app.phase = (app.phase + 0.56) % std::f32::consts::TAU;
-                    app.draw(hwnd);
+                    if app.frame.is_none() {
+                        app.phase = (app.phase + 0.56) % std::f32::consts::TAU;
+                        app.draw(hwnd);
+                    }
                 }
                 (WM_TIMER, TOAST_TIMER) => {
                     if app
@@ -1415,25 +1860,32 @@ unsafe extern "system" fn window(
                     }
                 }
                 (WM_CLIPBOARDUPDATE, _) => {
-                    if GetClipboardSequenceNumber() != app.own_clipboard {
+                    let sequence = GetClipboardSequenceNumber();
+                    if sequence != app.clipboard_seen {
                         if let Some(text) = focus::read(hwnd) {
                             focus::remember(&mut app.history, text);
-                            if app.visible && app.tab == Tab::Focus && app.opening > 0.96 {
+                            if app.visible && app.tab == Tab::Shelf && app.opening > 0.96 {
                                 app.draw(hwnd);
                             }
                         }
-                        if let Some(path) = shelf::capture_clipboard(hwnd) {
+                        if let Some(path) = shelf::capture_clipboard(hwnd, sequence) {
+                            app.clipboard_seen = sequence;
                             let bytes = shelf::image_bytes(&path);
-                            app.insert(hwnd, path, bytes, true);
-                            if app.visible {
-                                app.aim(hwnd);
-                                app.draw(hwnd);
+                            if app.insert(hwnd, path.clone(), bytes, true) {
+                                if app.visible {
+                                    app.aim(hwnd);
+                                    app.draw(hwnd);
+                                }
+                            } else {
+                                // This path was created for this clipboard update alone.
+                                let _ = std::fs::remove_file(path);
                             }
                         }
                     }
                 }
                 (WM_POWERBROADCAST, _) => {
                     if app.refresh_power() && app.visible {
+                        app.aim(hwnd);
                         app.draw(hwnd);
                     }
                 }
@@ -1453,13 +1905,22 @@ unsafe extern "system" fn window(
                         if let Some((surface, monitor, origin, scale)) = placement(hwnd) {
                             (app.surface, app.monitor, app.origin, app.scale) =
                                 (surface, monitor, origin, scale);
+                            let was_held = app.position.held();
+                            app.position
+                                .resize((monitor.right - monitor.left) as f32 / scale);
+                            if was_held && GetCapture() == hwnd {
+                                ReleaseCapture();
+                            }
+                            app.refresh_foreground(hwnd);
+                            app.refresh_visibility(hwnd);
                             if app.visible {
                                 app.draw(hwnd);
+                                app.aim(hwnd);
                             }
                         }
                     }
                 }
-                (WM_LBUTTONDOWN, _) => app.click(hwnd, x, y),
+                (WM_LBUTTONDOWN, _) => app.click(hwnd, pointer, x, y),
 
                 (WM_MOUSEMOVE, _) if app.drag.is_some() => {
                     app.set_volume(x);
@@ -1469,15 +1930,22 @@ unsafe extern "system" fn window(
                     app.set_brightness(x);
                     app.draw(hwnd);
                 }
+                (WM_MOUSEMOVE, _) if app.position.held() => app.update_position(),
                 (WM_MOUSEMOVE, _) if app.visible => {
                     app.move_press(hwnd, x, y);
                     app.aim(hwnd);
                 }
                 (WM_LBUTTONUP, _) => app.release(hwnd),
-                (WM_CAPTURECHANGED, _) => {
+                (WM_CAPTURECHANGED | WM_CANCELMODE, _) => {
+                    if app.position.held() {
+                        app.position.cancel();
+                    }
                     app.press = None;
                     app.drag = None;
                     app.commit_brightness();
+                    if message == WM_CANCELMODE && GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
                     app.aim(hwnd);
                 }
                 (TRAY, _) if lparam as u32 == WM_RBUTTONUP || lparam as u32 == WM_CONTEXTMENU => {
@@ -1555,7 +2023,8 @@ unsafe fn run() -> bool {
             DragAcceptFiles(hwnd, 1);
         }
         AddClipboardFormatListener(hwnd);
-        let wheel_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), instance, 0);
+        RegisterHotKey(hwnd, TOGGLE_HOTKEY, MOD_ALT | MOD_NOREPEAT, VK_N as u32);
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let power = RegisterPowerSettingNotification(
             hwnd,
             &GUID_ACDC_POWER_SOURCE,
@@ -1567,6 +2036,7 @@ unsafe fn run() -> bool {
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
         SetCoalescableTimer(hwnd, STATUS, 350, None, 45);
+        SetCoalescableTimer(hwnd, POINTER, 80, None, 10);
         let mut message = MSG::default();
         let success = loop {
             match GetMessageW(&mut message, null_mut(), 0, 0) {
@@ -1581,8 +2051,8 @@ unsafe fn run() -> bool {
                 }
             }
         };
-        if !wheel_hook.is_null() {
-            UnhookWindowsHookEx(wheel_hook);
+        if !mouse_hook.is_null() {
+            UnhookWindowsHookEx(mouse_hook);
         }
         if power != 0 {
             UnregisterPowerSettingNotification(power);

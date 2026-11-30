@@ -12,17 +12,20 @@ use windows::{
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
-    core::{PCWSTR, w},
+    core::{IUnknown, Interface, w},
 };
 use windows_sys::Win32::Graphics::GdiPlus::*;
+
+const INTER: &[u8] = include_bytes!("../assets/InterVariable.ttf");
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Style {
     pub size: f32,
     pub color: u32,
     pub centered: bool,
-    pub semibold: bool,
+    pub weight: DWRITE_FONT_WEIGHT,
     pub tabular: bool,
+    pub tracking_em: f32,
 }
 
 impl Style {
@@ -31,20 +34,57 @@ impl Style {
             size,
             color,
             centered: false,
-            semibold: false,
+            weight: DWRITE_FONT_WEIGHT_NORMAL,
             tabular: false,
+            tracking_em: 0.0,
+        }
+    }
+
+    pub fn medium(size: f32, color: u32) -> Self {
+        Self {
+            weight: DWRITE_FONT_WEIGHT_MEDIUM,
+            ..Self::body(size, color)
+        }
+    }
+
+    pub fn semibold(size: f32, color: u32) -> Self {
+        Self {
+            weight: DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            ..Self::body(size, color)
+        }
+    }
+
+    pub fn heading(size: f32, color: u32) -> Self {
+        Self {
+            tracking_em: -0.01,
+            ..Self::medium(size, color)
         }
     }
 }
 
 pub struct Typeface {
-    dwrite: IDWriteFactory,
+    dwrite: IDWriteFactory5,
+    collection: IDWriteFontCollection2,
+    _font_loader: FontLoader,
+    rendering: IDWriteRenderingParams,
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
-    family: PCWSTR,
     tabular: IDWriteTypography,
     scale: f32,
     cache: RefCell<Vec<TextBitmap>>,
+}
+
+struct FontLoader {
+    factory: IDWriteFactory5,
+    loader: IDWriteInMemoryFontFileLoader,
+}
+
+impl Drop for FontLoader {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.factory.UnregisterFontFileLoader(&self.loader);
+        }
+    }
 }
 
 struct TextBitmap {
@@ -66,29 +106,44 @@ impl Drop for TextBitmap {
 impl Typeface {
     pub unsafe fn new(scale: f32) -> Option<Self> {
         unsafe {
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let loader = dwrite.CreateInMemoryFontFileLoader().ok()?;
+            dwrite.RegisterFontFileLoader(&loader).ok()?;
+            let font_loader = FontLoader {
+                factory: dwrite.clone(),
+                loader,
+            };
+            let file = font_loader
+                .loader
+                .CreateInMemoryFontFileReference(
+                    &dwrite,
+                    INTER.as_ptr().cast(),
+                    INTER.len() as u32,
+                    None::<&IUnknown>,
+                )
+                .ok()?;
+            let builder = dwrite.CreateFontSetBuilder().ok()?;
+            builder.AddFontFile(&file).ok()?;
+            let set = builder.CreateFontSet().ok()?;
+            let collection = dwrite
+                .cast::<IDWriteFactory6>()
+                .ok()?
+                .CreateFontCollectionFromFontSet(&set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)
+                .ok()?;
+            let rendering = dwrite
+                .cast::<IDWriteFactory>()
+                .ok()?
+                .CreateCustomRenderingParams(
+                    2.2,
+                    0.0,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_FLAT,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                )
+                .ok()?;
             let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
             let wic =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-            let mut systems = None;
-            dwrite.GetSystemFontCollection(&mut systems, false).ok()?;
-            let collection = systems?;
-            let family = [
-                w!("Segoe UI Variable"),
-                w!("Segoe UI Variable Text"),
-                w!("Inter"),
-                w!("Segoe UI"),
-            ]
-            .into_iter()
-            .find(|name| {
-                let mut index = 0;
-                let mut found = windows::core::BOOL(0);
-                collection
-                    .FindFamilyName(*name, &mut index, &mut found)
-                    .is_ok()
-                    && found.as_bool()
-            })
-            .unwrap_or(w!("Segoe UI"));
             let tabular = dwrite.CreateTypography().ok()?;
             tabular
                 .AddFontFeature(DWRITE_FONT_FEATURE {
@@ -98,9 +153,11 @@ impl Typeface {
                 .ok()?;
             Some(Self {
                 dwrite,
+                collection,
+                _font_loader: font_loader,
+                rendering,
                 d2d,
                 wic,
-                family,
                 tabular,
                 scale,
                 cache: RefCell::new(Vec::new()),
@@ -133,18 +190,71 @@ impl Typeface {
                 cache.last().unwrap()
             }
         };
-        let x = (bounds.X * self.scale).round() / self.scale;
-        let y = (bounds.Y * self.scale).round() / self.scale;
+        let width = size.0 as f32 / self.scale;
+        let height = size.1 as f32 / self.scale;
+        let mut origin = PointF {
+            X: bounds.X,
+            Y: bounds.Y,
+        };
+        let mut corners = [
+            origin,
+            PointF {
+                X: origin.X + width,
+                Y: origin.Y + height,
+            },
+        ];
         unsafe {
-            GdipSetInterpolationMode(graphics, InterpolationModeNearestNeighbor);
-            GdipDrawImageRect(
+            let mut interpolation = InterpolationModeHighQualityBilinear;
+            if GdipTransformPoints(
+                graphics,
+                CoordinateSpaceDevice,
+                CoordinateSpaceWorld,
+                corners.as_mut_ptr(),
+                2,
+            ) == Ok
+                && (corners[1].X - corners[0].X - size.0 as f32).abs() < 0.01
+                && (corners[1].Y - corners[0].Y - size.1 as f32).abs() < 0.01
+            {
+                // Align the cached image as a whole. DirectWrite's glyph positions stay subpixel.
+                let mut aligned = PointF {
+                    X: corners[0].X.round(),
+                    Y: corners[0].Y.round(),
+                };
+                if GdipTransformPoints(
+                    graphics,
+                    CoordinateSpaceWorld,
+                    CoordinateSpaceDevice,
+                    &mut aligned,
+                    1,
+                ) == Ok
+                {
+                    origin = aligned;
+                    interpolation = InterpolationModeNearestNeighbor;
+                }
+            }
+            let mut state = 0;
+            if GdipSaveGraphics(graphics, &mut state) != Ok {
+                return;
+            }
+            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+            GdipSetInterpolationMode(graphics, interpolation);
+            GdipDrawImageRectRect(
                 graphics,
                 entry.bitmap.cast(),
-                x,
-                y,
-                size.0 as f32 / self.scale,
-                size.1 as f32 / self.scale,
+                origin.X,
+                origin.Y,
+                width,
+                height,
+                0.0,
+                0.0,
+                size.0 as f32,
+                size.1 as f32,
+                UnitPixel,
+                null(),
+                0,
+                null_mut(),
             );
+            GdipRestoreGraphics(graphics, state);
         }
     }
 
@@ -173,17 +283,15 @@ impl Typeface {
                 .d2d
                 .CreateWicBitmapRenderTarget(&bitmap, &properties)
                 .ok()?;
+            // Cache neutral coverage for text composited into the layered window.
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.SetTextRenderingParams(&self.rendering);
             let font = self
                 .dwrite
                 .CreateTextFormat(
-                    self.family,
-                    None,
-                    if style.semibold {
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD
-                    } else {
-                        DWRITE_FONT_WEIGHT_NORMAL
-                    },
+                    w!("Inter Variable"),
+                    &self.collection,
+                    style.weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     style.size,
@@ -206,6 +314,11 @@ impl Typeface {
             )
             .ok()?;
             let wide = text.encode_utf16().collect::<Vec<_>>();
+            let text_range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: wide.len() as u32,
+            };
+            // CreateTextLayout uses DWRITE_MEASURING_MODE_NATURAL.
             let layout = self
                 .dwrite
                 .CreateTextLayout(
@@ -215,16 +328,15 @@ impl Typeface {
                     size.1 as f32 / self.scale,
                 )
                 .ok()?;
-            if style.tabular {
-                layout
-                    .SetTypography(
-                        &self.tabular,
-                        DWRITE_TEXT_RANGE {
-                            startPosition: 0,
-                            length: wide.len() as u32,
-                        },
-                    )
+            let spacing = layout.cast::<IDWriteTextLayout1>().ok()?;
+            spacing.SetPairKerning(true, text_range).ok()?;
+            if style.tracking_em != 0.0 {
+                spacing
+                    .SetCharacterSpacing(0.0, style.tracking_em * style.size, 0.0, text_range)
                     .ok()?;
+            }
+            if style.tabular {
+                layout.SetTypography(&self.tabular, text_range).ok()?;
             }
             let component = |shift| ((style.color >> shift) & 255u32) as f32 / 255.0;
             let brush = target
@@ -244,7 +356,7 @@ impl Typeface {
                 Default::default(),
                 &layout,
                 &brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
             );
             target.EndDraw(None, None).ok()?;
             let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];

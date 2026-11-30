@@ -13,24 +13,27 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND as OleWindow,
-            POINTL,
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL,
+            HWND as OleWindow, POINTL,
         },
         System::{
-            Com::{CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
+            Com::{
+                CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0,
+                TYMED_HGLOBAL,
+            },
             Ole::*,
             SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
         },
         UI::Shell::{
             BHID_DataObject, FOLDERID_Screenshots, IShellItem, KF_FLAG_DONT_VERIFY,
-            SHCreateItemFromParsingName, SHGetKnownFolderPath,
+            SHCreateDataObject, SHCreateItemFromParsingName, SHGetKnownFolderPath,
         },
     },
     core::{BOOL, HRESULT, PCWSTR, Ref, implement},
 };
 use windows_sys::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{GlobalFree, HWND},
         Graphics::{
             Gdi::{DeleteObject, HBITMAP},
             GdiPlus::*,
@@ -38,7 +41,7 @@ use windows_sys::{
         System::{
             DataExchange::*,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-            Ole::{CF_BITMAP, CF_HDROP as DROP_FORMAT},
+            Ole::{CF_BITMAP, CF_HDROP as DROP_FORMAT, CF_UNICODETEXT},
         },
         UI::{
             Shell::{DragQueryFileW, HDROP},
@@ -187,7 +190,7 @@ fn scan(folders: &[PathBuf]) -> HashMap<PathBuf, (SystemTime, u64)> {
         .collect()
 }
 
-fn capture_path() -> Option<PathBuf> {
+fn capture_path(sequence: u32) -> Option<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)?
         .join("DesktopNotch")
@@ -197,7 +200,10 @@ fn capture_path() -> Option<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
         .as_millis();
-    let path = root.join(format!("Screenshot-{now}-{}.png", std::process::id()));
+    let path = root.join(format!(
+        "Screenshot-{now}-{}-{sequence}.png",
+        std::process::id()
+    ));
     // Age out only our own clipboard snapshots. User files are references.
     if let std::result::Result::Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -218,7 +224,7 @@ fn capture_path() -> Option<PathBuf> {
     Some(path)
 }
 
-pub unsafe fn capture_clipboard(hwnd: HWND) -> Option<PathBuf> {
+pub unsafe fn capture_clipboard(hwnd: HWND, sequence: u32) -> Option<PathBuf> {
     unsafe {
         if GetClipboardOwner() == hwnd || OpenClipboard(hwnd) == 0 {
             return None;
@@ -257,7 +263,7 @@ pub unsafe fn capture_clipboard(hwnd: HWND) -> Option<PathBuf> {
         if bytes.is_none() && bitmap.is_null() {
             return None;
         }
-        let path = capture_path();
+        let path = capture_path(sequence);
         if let Some(bytes) = bytes {
             let path = path?;
             return fs::write(&path, bytes).ok().map(|_| path);
@@ -332,11 +338,44 @@ impl IDropSource_Impl for Source_Impl {
 
 pub unsafe fn drag_out(path: &Path) {
     if let Some(object) = unsafe { data_object(path) } {
-        let source: IDropSource = Source.into();
-        let mut effect = DROPEFFECT_NONE;
-        unsafe {
-            let _ = DoDragDrop(&object, &source, DROPEFFECT_COPY, &mut effect);
+        unsafe { drag_data(&object) };
+    }
+}
+
+pub unsafe fn drag_text(text: &str) {
+    let std::result::Result::Ok(object) =
+        (unsafe { SHCreateDataObject::<_, IDataObject>(None, None, None) })
+    else {
+        return;
+    };
+    let Some(memory) = crate::focus::text_memory(text) else {
+        return;
+    };
+    let format = FORMATETC {
+        cfFormat: CF_UNICODETEXT,
+        ..file_format()
+    };
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 {
+            hGlobal: HGLOBAL(memory),
+        },
+        ..Default::default()
+    };
+    unsafe {
+        if object.SetData(&format, &medium, true).is_ok() {
+            drag_data(&object);
+        } else {
+            GlobalFree(memory);
         }
+    }
+}
+
+unsafe fn drag_data(object: &IDataObject) {
+    let source: IDropSource = Source.into();
+    let mut effect = DROPEFFECT_NONE;
+    unsafe {
+        let _ = DoDragDrop(object, &source, DROPEFFECT_COPY, &mut effect);
     }
 }
 
