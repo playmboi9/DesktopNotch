@@ -1,6 +1,6 @@
 [package]
 name = "desktopnotch"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 license = "MIT"
 description = "An interactive desktop notch for Windows 11"
