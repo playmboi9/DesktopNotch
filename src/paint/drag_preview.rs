@@ -1,5 +1,6 @@
 use super::{Image, LayerPixels, PARGB, rect, rounded};
 use std::{
+    mem::size_of,
     ptr::{copy_nonoverlapping, null_mut},
     result::Result::Ok,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -174,9 +175,14 @@ impl Overlay {
             if GetCursorPos(&mut cursor) == 0 {
                 return None;
             }
-            let side = ((MAX_WIDTH + PADDING * 2.0) * scale).ceil() as i32;
-            let pixels = LayerPixels::new(side, side)?;
-            // A transparent layered popup sits above other apps and lets OLE hit-test through it.
+            let source = Card::fit(&image, bounds);
+            let lifted = Card::fit(
+                &image,
+                rect(0.0, 0.0, MAX_WIDTH * scale, MAX_HEIGHT * scale),
+            );
+            let width = (source.width.max(lifted.width) + 2.0 * PADDING * scale).ceil() as i32;
+            let height = (source.height.max(lifted.height) + 2.0 * PADDING * scale).ceil() as i32;
+            let pixels = LayerPixels::new(width, height)?;
             let window = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -188,8 +194,8 @@ impl Overlay {
                 WS_POPUP,
                 0,
                 0,
-                side,
-                side,
+                width,
+                height,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -198,11 +204,6 @@ impl Overlay {
             if window.is_null() {
                 return None;
             }
-            let source = Card::fit(&image, bounds);
-            let lifted = Card::fit(
-                &image,
-                rect(0.0, 0.0, MAX_WIDTH * scale, MAX_HEIGHT * scale),
-            );
             let mut preview = Self {
                 window,
                 pixels,
@@ -217,9 +218,7 @@ impl Overlay {
                 tilt_speed: 0.0,
                 returning: None,
             };
-            if !motion {
-                preview.follow(cursor, 1.0);
-            }
+            preview.follow(cursor, 0.001);
             if !preview.paint(1.0) {
                 return None;
             }
@@ -287,12 +286,29 @@ impl Overlay {
     fn follow(&mut self, cursor: POINT, dt: f32) {
         let (width, height) = self.lift;
         let x = cursor.x as f32 + width * 0.35 + 8.0 * self.scale;
-        let y = cursor.y as f32 + height * 0.43 + 8.0 * self.scale;
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let near_bottom = unsafe {
+            let handle = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(handle, &mut monitor) != 0
+                && monitor.rcMonitor.bottom - cursor.y < self.pixels.size.cy + 4
+        };
+        let side = if near_bottom { -1.0 } else { 1.0 };
+        // Keep the entire overlay out of the cursor's hit-test point during OLE drag.
+        let edge = cursor.y as f32 + (self.pixels.size.cy as f32 * 0.5 + 4.0) * side;
+        let y = edge + 4.0 * self.scale * side;
         if self.motion {
             let t = 1.0 - (-30.0 * dt).exp();
             let lag = 34.0 * self.scale;
             self.card.x = mix(self.card.x, x, t).clamp(x - lag, x + lag);
-            self.card.y = mix(self.card.y, y, t).clamp(y - lag, y + lag);
+            let wanted = mix(self.card.y, y, t).clamp(y - lag, y + lag);
+            self.card.y = if near_bottom {
+                wanted.min(edge)
+            } else {
+                wanted.max(edge)
+            };
             self.card.width = mix(self.card.width, width, t);
             self.card.height = mix(self.card.height, height, t);
 
@@ -319,7 +335,8 @@ impl Overlay {
     }
 
     unsafe fn paint(&self, opacity: f32) -> bool {
-        let half = self.pixels.size.cx as f32 * 0.5;
+        let half_x = self.pixels.size.cx as f32 * 0.5;
+        let half_y = self.pixels.size.cy as f32 * 0.5;
         let card = self.card;
         let bounds = rect(
             -card.width * 0.5,
@@ -335,7 +352,7 @@ impl Overlay {
             GdipGraphicsClear(graphics, 0);
             GdipSetPageUnit(graphics, UnitPixel);
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipTranslateWorldTransform(graphics, half, half, MatrixOrderPrepend);
+            GdipTranslateWorldTransform(graphics, half_x, half_y, MatrixOrderPrepend);
             GdipRotateWorldTransform(graphics, card.angle, MatrixOrderPrepend);
             let scale = self.scale;
             for (padding, tint) in [(8.0, 0x24000000), (5.0, 0x38000000), (2.0, 0x52000000)] {
@@ -366,8 +383,8 @@ impl Overlay {
             self.image.draw_fit(graphics, bounds);
             GdipDeleteGraphics(graphics);
             let destination = POINT {
-                x: (card.x - half).round() as i32,
-                y: (card.y - half).round() as i32,
+                x: (card.x - half_x).round() as i32,
+                y: (card.y - half_y).round() as i32,
             };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,

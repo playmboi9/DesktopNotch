@@ -3,9 +3,10 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
+    mem::size_of,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::{copy_nonoverlapping, null, null_mut},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
     time::{Duration, SystemTime},
@@ -22,7 +23,7 @@ use windows::{
                 TYMED_HGLOBAL,
             },
             Ole::*,
-            SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+            SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS},
         },
         UI::Shell::{
             BHID_DataObject, FOLDERID_Screenshots, IShellItem, KF_FLAG_DONT_VERIFY,
@@ -40,16 +41,19 @@ use windows_sys::{
         },
         System::{
             DataExchange::*,
-            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_BITMAP, CF_HDROP as DROP_FORMAT, CF_UNICODETEXT},
         },
         UI::{
-            Shell::{DragQueryFileW, HDROP},
+            Shell::{DROPFILES, DragQueryFileW, HDROP},
             WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, LR_CREATEDIBSECTION},
         },
     },
     core::GUID,
 };
+
+mod storage;
+pub use storage::{ImportEvent, Imports, archive, storage_path};
 
 pub const CAPACITY: usize = 30;
 const PNG_ENCODER: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
@@ -337,20 +341,48 @@ impl IDropSource_Impl for Source_Impl {
 }
 
 pub unsafe fn drag_out(path: &Path) -> bool {
-    unsafe { data_object(path).is_some_and(|object| drag_data(&object)) }
+    if !path.is_file() {
+        return false;
+    }
+    let mut name = wide(path);
+    name.push(0);
+    let header_size = size_of::<DROPFILES>();
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, header_size + name.len() * size_of::<u16>());
+        if memory.is_null() {
+            return false;
+        }
+        let header = GlobalLock(memory).cast::<DROPFILES>();
+        if header.is_null() {
+            GlobalFree(memory);
+            return false;
+        }
+        header.write(DROPFILES {
+            pFiles: header_size as u32,
+            fWide: 1,
+            ..Default::default()
+        });
+        copy_nonoverlapping(name.as_ptr(), header.add(1).cast::<u16>(), name.len());
+        GlobalUnlock(memory);
+        drag_payload(DROP_FORMAT, memory)
+    }
 }
 
 pub unsafe fn drag_text(text: &str) {
+    if let Some(memory) = crate::focus::text_memory(text) {
+        unsafe { drag_payload(CF_UNICODETEXT, memory) };
+    }
+}
+
+unsafe fn drag_payload(format: u16, memory: windows_sys::Win32::Foundation::HGLOBAL) -> bool {
     let std::result::Result::Ok(object) =
         (unsafe { SHCreateDataObject::<_, IDataObject>(None, None, None) })
     else {
-        return;
-    };
-    let Some(memory) = crate::focus::text_memory(text) else {
-        return;
+        unsafe { GlobalFree(memory) };
+        return false;
     };
     let format = FORMATETC {
-        cfFormat: CF_UNICODETEXT,
+        cfFormat: format,
         ..file_format()
     };
     let medium = STGMEDIUM {
@@ -362,9 +394,10 @@ pub unsafe fn drag_text(text: &str) {
     };
     unsafe {
         if object.SetData(&format, &medium, true).is_ok() {
-            drag_data(&object);
+            drag_data(&object)
         } else {
             GlobalFree(memory);
+            false
         }
     }
 }
@@ -398,7 +431,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
@@ -408,35 +441,40 @@ impl IDropTarget_Impl for Target_Impl {
                 .is_some_and(|object| unsafe { object.QueryGetData(&file_format()).is_ok() });
         self.accepts.set(accepts);
         let over = accepts && crate::drag_in_area(point.x, point.y);
-        crate::drag_hover(self.hwnd as HWND, over);
+        crate::drag_hover(self.hwnd as HWND, over, keys.0 & MK_CONTROL.0 != 0);
         set_effect(effect, over);
         std::result::Result::Ok(())
     }
     fn DragOver(
         &self,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let over = self.accepts.get() && crate::drag_in_area(point.x, point.y);
-        crate::drag_hover(self.hwnd as HWND, over);
+        crate::drag_hover(self.hwnd as HWND, over, keys.0 & MK_CONTROL.0 != 0);
         set_effect(effect, over);
         std::result::Result::Ok(())
     }
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.accepts.set(false);
-        crate::drag_hover(self.hwnd as HWND, false);
+        crate::drag_hover(self.hwnd as HWND, false, false);
         std::result::Result::Ok(())
     }
     fn Drop(
         &self,
         data: Ref<IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let mut files = Vec::new();
-        if self.accepts.replace(false) && crate::drag_in_area(point.x, point.y) {
+        // Use COPY only to obtain the source paths. The storage worker performs any move
+        // itself so OLE never asks the source to delete files before they're saved.
+        if self.accepts.replace(false)
+            && offers_copy(effect)
+            && crate::drag_in_area(point.x, point.y)
+        {
             if let Some(data) = data.as_ref() {
                 if let std::result::Result::Ok(mut medium) = unsafe { data.GetData(&file_format()) }
                 {
@@ -447,12 +485,16 @@ impl IDropTarget_Impl for Target_Impl {
                 }
             }
         }
-        let accepted = !files.is_empty();
-        crate::drop_files(self.hwnd as HWND, files);
-        crate::drag_hover(self.hwnd as HWND, false);
+        let accepted = !files.is_empty()
+            && crate::drop_files(self.hwnd as HWND, files, keys.0 & MK_CONTROL.0 != 0);
+        crate::drag_hover(self.hwnd as HWND, false, false);
         set_effect(effect, accepted);
         std::result::Result::Ok(())
     }
+}
+
+fn offers_copy(effect: *const DROPEFFECT) -> bool {
+    unsafe { effect.as_ref() }.is_some_and(|effect| effect.0 & DROPEFFECT_COPY.0 != 0)
 }
 
 fn set_effect(effect: *mut DROPEFFECT, accepted: bool) {

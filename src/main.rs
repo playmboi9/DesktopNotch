@@ -100,6 +100,7 @@ struct FileTile {
     preview: Option<Image>,
     kind: String,
     screenshot: Option<ScreenshotIdentity>,
+    managed: bool,
 }
 
 struct Press {
@@ -173,12 +174,15 @@ struct Island {
     far_since: Option<Instant>,
     files: VecDeque<FileTile>,
     screenshots: shelf::Watch,
+    imports: shelf::Imports,
+    shelf_notice: Option<(Instant, &'static str)>,
     media: media::Feed,
     track: Option<media::Track>,
     cover: Option<Image>,
     toast: Option<(Instant, PathBuf)>,
     copied: Option<(Instant, PathBuf)>,
     receiving: bool,
+    receiving_copy: bool,
     receiving_level: f32,
     hovered: Option<usize>,
     fading_tile: Option<PathBuf>,
@@ -275,12 +279,15 @@ impl Island {
             far_since: None,
             files: VecDeque::new(),
             screenshots: shelf::Watch::start(),
+            imports: shelf::Imports::start(),
+            shelf_notice: None,
             media: media::Feed::start(),
             track: None,
             cover: None,
             toast: None,
             copied: None,
             receiving: false,
+            receiving_copy: false,
             receiving_level: 0.0,
             hovered: None,
             fading_tile: None,
@@ -577,6 +584,8 @@ impl Island {
                     toast,
                     tiles: &tiles,
                     receiving: self.receiving,
+                    receiving_copy: self.receiving_copy,
+                    shelf_notice: self.shelf_notice.map(|(_, text)| text),
                     receiving_level: self.receiving_level,
                     copied: self.copied.is_some(),
                     opening: self.opening,
@@ -641,8 +650,18 @@ impl Island {
             preview,
             kind,
             screenshot: fingerprint,
+            managed: !screenshot,
         });
-        self.files.truncate(shelf::CAPACITY);
+        if screenshot {
+            let mut automatic = 0;
+            self.files.retain(|tile| {
+                if tile.managed {
+                    return true;
+                }
+                automatic += 1;
+                automatic <= shelf::CAPACITY
+            });
+        }
         if screenshot {
             self.mascot.react(Reaction::Toast);
             self.toast = Some((Instant::now() + Duration::from_millis(2500), path));
@@ -653,8 +672,41 @@ impl Island {
         true
     }
 
+    fn shelf_notice(&mut self, message: &'static str) {
+        self.shelf_notice = Some((Instant::now() + Duration::from_secs(4), message));
+    }
+
     unsafe fn refresh_feeds(&mut self, hwnd: HWND) -> bool {
         let mut changed = false;
+        if self
+            .shelf_notice
+            .is_some_and(|(until, _)| Instant::now() >= until)
+        {
+            self.shelf_notice = None;
+            changed = true;
+        }
+        while let Ok(event) = self.imports.events.try_recv() {
+            match event {
+                shelf::ImportEvent::File {
+                    path,
+                    preview,
+                    source,
+                } if path.is_file() => {
+                    if let Some(source) = source {
+                        if source != path && !source.exists() {
+                            self.files.retain(|tile| tile.path != source);
+                        }
+                        self.mascot.react(Reaction::Drop);
+                    }
+                    changed |= unsafe { self.insert(hwnd, path, preview, false) };
+                }
+                shelf::ImportEvent::File { .. } => {}
+                shelf::ImportEvent::Notice(message) => {
+                    self.shelf_notice(message);
+                    changed = true;
+                }
+            }
+        }
         let next = self.media.tracks.try_iter().last();
         if let Some(next) = next {
             if let Some(track) = &next
@@ -679,7 +731,9 @@ impl Island {
             changed = true;
         }
         while let Ok((path, bytes)) = self.screenshots.screenshots.try_recv() {
-            changed |= unsafe { self.insert(hwnd, path, bytes, true) };
+            if path.is_file() {
+                changed |= unsafe { self.insert(hwnd, path, bytes, true) };
+            }
         }
         changed
     }
@@ -1359,9 +1413,19 @@ impl Island {
         }
         let layout = self.shelf_layout();
         if let Some(action) = layout.action_at(x, y) {
+            if self.shelf_notice.is_some()
+                && matches!(action, ShelfAction::ClearFiles | ShelfAction::ToggleMore)
+            {
+                return;
+            }
             match action {
                 ShelfAction::ClearFiles => {
-                    self.files.clear();
+                    self.files.retain(|tile| {
+                        tile.managed && tile.path.is_file() && shelf::archive(&tile.path).is_err()
+                    });
+                    if !self.files.is_empty() {
+                        self.shelf_notice("Часть файлов осталась на полке");
+                    }
                     self.toast = None;
                     self.copied = None;
                     self.shelf_page = 0;
@@ -1388,7 +1452,12 @@ impl Island {
             }
         } else if let Some((tile, remove)) = layout.tile_at(x, y) {
             if remove {
-                self.files.remove(tile);
+                let file = &self.files[tile];
+                if !file.managed || !file.path.is_file() || shelf::archive(&file.path).is_ok() {
+                    self.files.remove(tile);
+                } else {
+                    self.shelf_notice("Не удалось убрать файл");
+                }
                 self.hovered = None;
                 self.shelf_page = self.shelf_layout().page();
             } else if let Some(file) = self.files.get(tile) {
@@ -1607,14 +1676,15 @@ unsafe extern "system" fn mouse_hook(code: i32, event: WPARAM, data: LPARAM) -> 
     }
 }
 
-fn drag_hover(hwnd: HWND, receiving: bool) {
+fn drag_hover(hwnd: HWND, receiving: bool, copy: bool) {
     APP.with(|state| {
         if let Ok(mut state) = state.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
-                if app.receiving == receiving {
+                if app.receiving == receiving && app.receiving_copy == copy {
                     return;
                 }
                 app.receiving = receiving;
+                app.receiving_copy = copy;
                 if receiving {
                     app.tab = Tab::Shelf;
                 }
@@ -1627,31 +1697,27 @@ fn drag_hover(hwnd: HWND, receiving: bool) {
     });
 }
 
-fn drop_files(hwnd: HWND, paths: Vec<PathBuf>) {
-    if paths.is_empty() {
-        return;
-    }
+fn drop_files(hwnd: HWND, paths: Vec<PathBuf>, copy: bool) -> bool {
     APP.with(|state| {
         if let Ok(mut state) = state.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
-                for path in paths.into_iter().rev() {
-                    let preview = shelf::image_bytes(&path);
-                    unsafe {
-                        app.insert(hwnd, path, preview, false);
-                    }
-                }
+                let queued = !paths.is_empty() && app.imports.enqueue(paths, copy);
                 app.tab = Tab::Shelf;
                 app.expanded = true;
                 app.dismiss_on_leave = true;
                 app.far_since = None;
-                app.mascot.react(Reaction::Drop);
+                if !queued {
+                    app.shelf_notice("Не удалось добавить файлы");
+                }
                 unsafe {
                     app.aim(hwnd);
                     app.draw(hwnd);
                 }
+                return queued;
             }
         }
-    });
+        false
+    })
 }
 
 unsafe fn drag_out(hwnd: HWND) {
@@ -1688,13 +1754,17 @@ unsafe fn drag_out(hwnd: HWND) {
                 ReleaseCapture();
             }
             if GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
-                match &item {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT as isize);
+                let dropped = match &item {
                     DragItem::File(path) => shelf::drag_out(path),
                     DragItem::Text(text) => {
                         shelf::drag_text(text);
                         false
                     }
-                }
+                };
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+                dropped
             } else {
                 false
             }
@@ -1840,6 +1910,7 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
             w!("Живые эмоции"),
         );
         AppendMenuW(menu, MF_STRING, 2, w!("Выход"));
+        AppendMenuW(menu, MF_STRING, 5, w!("Открыть папку полки"));
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
         SetForegroundWindow(hwnd);
@@ -1861,6 +1932,18 @@ unsafe fn tray_menu(hwnd: HWND, app: &mut Island) {
             }
             2 => {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            5 => {
+                if let Ok(folder) = shelf::storage_path() {
+                    ShellExecuteW(
+                        hwnd,
+                        w!("open"),
+                        shelf::wide(&folder).as_ptr(),
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
             }
             3 | 4 => {
                 app.change_setting(
@@ -1906,7 +1989,9 @@ unsafe extern "system" fn window(
                 let drop = wparam as HDROP;
                 let paths = shelf::paths(drop);
                 DragFinish(drop);
-                drop_files(hwnd, paths);
+                if !paths.is_empty() {
+                    drop_files(hwnd, paths, GetAsyncKeyState(VK_CONTROL as i32) < 0);
+                }
                 return 0;
             }
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,

@@ -438,6 +438,8 @@ pub struct Scene<'a> {
     pub toast: Option<Option<&'a Image>>,
     pub tiles: &'a [Tile<'a>],
     pub receiving: bool,
+    pub receiving_copy: bool,
+    pub shelf_notice: Option<&'static str>,
     pub receiving_level: f32,
     pub copied: bool,
     pub opening: f32,
@@ -1727,7 +1729,13 @@ unsafe fn draw_shelf(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'
             );
         }
         let caption = if scene.receiving {
-            "Отпусти, чтобы добавить"
+            if scene.receiving_copy {
+                "Копировать на полку"
+            } else {
+                "Перенести · Ctrl — копия"
+            }
+        } else if let Some(message) = scene.shelf_notice {
+            message
         } else if scene.copied {
             "Скопировано"
         } else {
@@ -1740,13 +1748,17 @@ unsafe fn draw_shelf(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'
             rect(
                 LEFT,
                 43.0,
-                if scene.receiving { 204.0 } else { 115.0 },
+                if scene.receiving || scene.shelf_notice.is_some() {
+                    204.0
+                } else {
+                    115.0
+                },
                 20.0,
             ),
             11.0,
             TEXT,
         );
-        if !scene.receiving {
+        if !scene.receiving && scene.shelf_notice.is_none() {
             if layout.count > 0 {
                 text_control(
                     graphics,
