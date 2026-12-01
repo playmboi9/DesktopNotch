@@ -17,10 +17,11 @@ mod typeface;
 
 use mascot::{Eyes, Mascot, Reaction};
 use paint::{
-    BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, FocusView, Image, Notch, OPEN_HEIGHT,
-    OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Setting, ShelfAction, ShelfLayout, Surface,
-    TOP_OVERDRAW, Tab, Tile, WIDTH, focus_action, gear_at, history_at, media_at, mute_at,
-    output_at, output_row_at, preset_at, setting_at, tab_at, toggle_at, volume_track,
+    BRIGHTNESS_Y, CONTROL_TRACK_WIDTH, CONTROL_TRACK_X, DragPreview, FocusView, Image, Notch,
+    OPEN_HEIGHT, OUTPUT_ROW_HEIGHT, OUTPUT_ROWS, RemoteView, Scene, Setting, ShelfAction,
+    ShelfLayout, Surface, TOP_OVERDRAW, Tab, Tile, WIDTH, focus_action, gear_at, history_at,
+    media_at, mute_at, output_at, output_row_at, preset_at, setting_at, tab_at, toggle_at,
+    volume_track,
 };
 use std::{
     cell::RefCell,
@@ -29,6 +30,7 @@ use std::{
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
+    rc::Rc,
     time::{Duration, Instant},
 };
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -44,7 +46,7 @@ use windows_sys::{
         Foundation::*,
         Graphics::{
             Gdi::*,
-            GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, Ok as GDI_OK},
+            GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, Ok as GDI_OK, RectF},
         },
         System::{
             DataExchange::{
@@ -96,7 +98,7 @@ impl ScreenshotIdentity {
 struct FileTile {
     path: PathBuf,
     name: String,
-    preview: Option<Image>,
+    preview: Option<Rc<Image>>,
     kind: String,
     screenshot: Option<ScreenshotIdentity>,
 }
@@ -184,6 +186,7 @@ struct Island {
     fade_level: f32,
     press: Option<Press>,
     queued_drag: Option<DragItem>,
+    drag_preview: Option<DragPreview>,
     outgoing: bool,
     clipboard_seen: u32,
     idle_level: f32,
@@ -285,6 +288,7 @@ impl Island {
             fade_level: 0.0,
             press: None,
             queued_drag: None,
+            drag_preview: None,
             outgoing: false,
             clipboard_seen: 0,
             idle_level: 0.0,
@@ -398,6 +402,25 @@ impl Island {
         )
     }
 
+    fn file_preview_bounds(&self, path: &std::path::Path) -> Option<RectF> {
+        if !self.visible || self.tab != Tab::Shelf || self.opening < 0.96 {
+            return None;
+        }
+        let shelf = self.shelf_layout();
+        let slot = shelf
+            .range()
+            .position(|index| self.files[index].path == path)?;
+        let bounds = shelf.tile_preview(slot);
+        let notch = self.notch();
+        Some(RectF {
+            X: self.origin.x as f32
+                + (notch.center + (bounds.X - WIDTH * 0.5) * notch.stretch) * self.scale,
+            Y: (self.origin.y + TOP_OVERDRAW) as f32 + bounds.Y * self.scale,
+            Width: bounds.Width * notch.stretch * self.scale,
+            Height: bounds.Height * self.scale,
+        })
+    }
+
     fn target_extra_height(&self) -> f32 {
         match self.tab {
             Tab::Media => self.output_target_height(),
@@ -492,7 +515,7 @@ impl Island {
                 let file = &self.files[index];
                 Tile {
                     name: &file.name,
-                    preview: file.preview.as_ref(),
+                    preview: file.preview.as_deref(),
                     kind: &file.kind,
                     hovered: !self.receiving && !self.outgoing && self.hovered == Some(index),
                     copied: self
@@ -511,7 +534,7 @@ impl Island {
             self.files
                 .iter()
                 .find(|file| &file.path == path)
-                .and_then(|file| file.preview.as_ref())
+                .and_then(|file| file.preview.as_deref())
         });
         unsafe {
             self.surface.draw(
@@ -616,7 +639,7 @@ impl Island {
         self.files.push_front(FileTile {
             path: path.clone(),
             name,
-            preview,
+            preview: preview.map(Rc::new),
             kind,
             screenshot: fingerprint,
         });
@@ -716,6 +739,7 @@ impl Island {
             self.drag = None;
             self.press = None;
             self.queued_drag = None;
+            self.drag_preview = None;
             self.receiving = false;
             self.receiving_level = 0.0;
             self.hovered = None;
@@ -795,6 +819,7 @@ impl Island {
         };
         let interacting = self.receiving
             || self.outgoing
+            || self.drag_preview.is_some()
             || self.press.is_some()
             || self.drag.is_some()
             || self.brightness_drag;
@@ -929,10 +954,18 @@ impl Island {
     }
 
     unsafe fn animate(&mut self, hwnd: HWND) {
+        let now = Instant::now();
+        if let Some(preview) = self.drag_preview.as_mut() {
+            if unsafe { preview.frame(now) } {
+                self.request_frame();
+            } else {
+                self.drag_preview = None;
+                unsafe { self.aim(hwnd) };
+            }
+        }
         let Some(previous) = self.frame else {
             return;
         };
-        let now = Instant::now();
         let dt = now.duration_since(previous).as_secs_f32().min(0.10);
         self.frame = Some(now);
 
@@ -1628,6 +1661,21 @@ unsafe fn drag_out(hwnd: HWND) {
         let mut state = state.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
         let item = app.queued_drag.take()?;
+        app.drag_preview = match &item {
+            DragItem::File(path) => app.file_preview_bounds(path).and_then(|bounds| {
+                let image = app
+                    .files
+                    .iter()
+                    .find(|file| file.path == *path)?
+                    .preview
+                    .clone()?;
+                unsafe { DragPreview::new(image, bounds, app.scale, app.motion) }
+            }),
+            DragItem::Text(_) => None,
+        };
+        if app.drag_preview.is_some() {
+            app.request_frame();
+        }
         app.outgoing = true;
         app.fading_tile = match &item {
             DragItem::File(path) => Some(path.clone()),
@@ -1640,21 +1688,38 @@ unsafe fn drag_out(hwnd: HWND) {
         Some(item)
     });
     if let Some(item) = item {
-        unsafe {
+        let dropped = unsafe {
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
             if GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
-                match item {
-                    DragItem::File(path) => shelf::drag_out(&path),
-                    DragItem::Text(text) => shelf::drag_text(&text),
+                match &item {
+                    DragItem::File(path) => shelf::drag_out(path),
+                    DragItem::Text(text) => {
+                        shelf::drag_text(text);
+                        false
+                    }
                 }
+            } else {
+                false
             }
-        }
+        };
         APP.with(|state| {
             if let Ok(mut state) = state.try_borrow_mut() {
                 if let Some(app) = state.as_mut() {
                     app.outgoing = false;
+                    let return_bounds = match &item {
+                        DragItem::File(path) if !dropped => app.file_preview_bounds(path),
+                        _ => None,
+                    };
+                    if !app
+                        .drag_preview
+                        .as_mut()
+                        .zip(return_bounds)
+                        .is_some_and(|(preview, bounds)| preview.return_to(bounds))
+                    {
+                        app.drag_preview = None;
+                    }
                     unsafe {
                         app.aim(hwnd);
                     }

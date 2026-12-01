@@ -336,10 +336,8 @@ impl IDropSource_Impl for Source_Impl {
     }
 }
 
-pub unsafe fn drag_out(path: &Path) {
-    if let Some(object) = unsafe { data_object(path) } {
-        unsafe { drag_data(&object) };
-    }
+pub unsafe fn drag_out(path: &Path) -> bool {
+    unsafe { data_object(path).is_some_and(|object| drag_data(&object)) }
 }
 
 pub unsafe fn drag_text(text: &str) {
@@ -371,11 +369,12 @@ pub unsafe fn drag_text(text: &str) {
     }
 }
 
-unsafe fn drag_data(object: &IDataObject) {
+unsafe fn drag_data(object: &IDataObject) -> bool {
     let source: IDropSource = Source.into();
     let mut effect = DROPEFFECT_NONE;
     unsafe {
-        let _ = DoDragDrop(object, &source, DROPEFFECT_COPY, &mut effect);
+        DoDragDrop(object, &source, DROPEFFECT_COPY, &mut effect) == DRAGDROP_S_DROP
+            && effect != DROPEFFECT_NONE
     }
 }
 

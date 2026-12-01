@@ -16,6 +16,9 @@ use windows_sys::Win32::{
     },
 };
 
+mod drag_preview;
+pub use drag_preview::DragPreview;
+
 pub const WIDTH: f32 = 580.0;
 pub const OUTPUT_ROWS: usize = 6;
 pub const OUTPUT_ROW_HEIGHT: f32 = 26.0;
@@ -246,6 +249,10 @@ impl ShelfLayout {
             76.0,
         )
     }
+    pub fn tile_preview(self, slot: usize) -> RectF {
+        let card = self.tile(slot);
+        rect(card.X + 5.0, card.Y + 4.0, card.Width - 10.0, 50.0)
+    }
     fn remove(self, index: usize) -> RectF {
         let tile = self.tile(index);
         rect(tile.X + tile.Width - 26.0, tile.Y + 55.0, 24.0, 20.0)
@@ -466,39 +473,29 @@ impl Notch {
     }
 }
 
-pub struct Surface {
+struct LayerPixels {
     dc: HDC,
     dib: HBITMAP,
     previous: HGDIOBJ,
     bits: *mut u8,
     bitmap: *mut GpBitmap,
-    scale: f32,
     size: SIZE,
-    initialized_at: Cell<Option<(i32, i32)>>,
-    previous_damage: Cell<Option<RECT>>,
-    typeface: Typeface,
 }
 
-impl Surface {
-    pub unsafe fn new(scale: f32, width: i32) -> Option<Self> {
-        let typeface = unsafe { Typeface::new(scale)? };
-        let height = (HEIGHT * scale).ceil() as i32 + TOP_OVERDRAW;
-        let mut surface = Self {
+impl LayerPixels {
+    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+        let mut pixels = Self {
             dc: unsafe { CreateCompatibleDC(null_mut()) },
             dib: null_mut(),
             previous: null_mut(),
             bits: null_mut(),
             bitmap: null_mut(),
-            scale,
             size: SIZE {
                 cx: width,
                 cy: height,
             },
-            initialized_at: Cell::new(None),
-            previous_damage: Cell::new(None),
-            typeface,
         };
-        if surface.dc.is_null() {
+        if pixels.dc.is_null() {
             return None;
         }
         let mut info = BITMAPINFO::default();
@@ -508,15 +505,14 @@ impl Surface {
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         let mut bits = null_mut();
-        surface.dib = unsafe {
-            CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
-        };
-        if surface.dib.is_null() || bits.is_null() {
+        pixels.dib =
+            unsafe { CreateDIBSection(pixels.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        if pixels.dib.is_null() || bits.is_null() {
             return None;
         }
-        surface.bits = bits.cast();
-        surface.previous = unsafe { SelectObject(surface.dc, surface.dib) };
-        if surface.previous.is_null() {
+        pixels.bits = bits.cast();
+        pixels.previous = unsafe { SelectObject(pixels.dc, pixels.dib) };
+        if pixels.previous.is_null() {
             return None;
         }
         // GDI+ PixelFormat32bppPARGB matches the premultiplied DIB expected by User32.
@@ -527,14 +523,35 @@ impl Surface {
                 height,
                 width * 4,
                 PARGB,
-                surface.bits,
-                &mut surface.bitmap,
+                pixels.bits,
+                &mut pixels.bitmap,
             )
         } != Ok
         {
             return None;
         }
-        Some(surface)
+        Some(pixels)
+    }
+}
+
+pub struct Surface {
+    pixels: LayerPixels,
+    scale: f32,
+    initialized_at: Cell<Option<(i32, i32)>>,
+    previous_damage: Cell<Option<RECT>>,
+    typeface: Typeface,
+}
+
+impl Surface {
+    pub unsafe fn new(scale: f32, width: i32) -> Option<Self> {
+        let height = (HEIGHT * scale).ceil() as i32 + TOP_OVERDRAW;
+        Some(Self {
+            pixels: unsafe { LayerPixels::new(width, height)? },
+            scale,
+            initialized_at: Cell::new(None),
+            previous_damage: Cell::new(None),
+            typeface: unsafe { Typeface::new(scale)? },
+        })
     }
 
     pub unsafe fn draw(&self, hwnd: HWND, origin: POINT, scene: Scene<'_>) -> bool {
@@ -559,8 +576,8 @@ impl Surface {
                 .max((15.0 * self.scale).ceil() as i32 + TOP_OVERDRAW);
         }
         damage.left = damage.left.max(0);
-        damage.right = damage.right.min(self.size.cx);
-        damage.bottom = damage.bottom.min(self.size.cy);
+        damage.right = damage.right.min(self.pixels.size.cx);
+        damage.bottom = damage.bottom.min(self.pixels.size.cy);
         // Include the previous silhouette so its old pixels become transparent in DWM.
         let dirty = if let Some(previous) = self.previous_damage.get() {
             RECT {
@@ -581,7 +598,7 @@ impl Surface {
         };
         unsafe {
             let mut graphics = null_mut();
-            if GdipGetImageGraphicsContext(self.bitmap.cast(), &mut graphics) != Ok {
+            if GdipGetImageGraphicsContext(self.pixels.bitmap.cast(), &mut graphics) != Ok {
                 return false;
             }
             GdipSetPageUnit(graphics, UnitPixel);
@@ -677,8 +694,8 @@ impl Surface {
             let info = UPDATELAYEREDWINDOWINFO {
                 cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
                 pptDst: position,
-                psize: &self.size,
-                hdcSrc: self.dc,
+                psize: &self.pixels.size,
+                hdcSrc: self.pixels.dc,
                 pptSrc: &source,
                 pblend: &blend,
                 dwFlags: ULW_ALPHA | if moved { 0 } else { ULW_EX_NORESIZE },
@@ -701,17 +718,17 @@ impl Surface {
 
     pub fn hit(&self, x: i32, y: i32) -> bool {
         if self.initialized_at.get().is_none()
-            || !(0..self.size.cx).contains(&x)
-            || !(0..self.size.cy).contains(&y)
+            || !(0..self.pixels.size.cx).contains(&x)
+            || !(0..self.pixels.size.cy).contains(&y)
         {
             return false;
         }
-        let index = ((y as usize * self.size.cx as usize + x as usize) * 4) + 3;
-        unsafe { *self.bits.add(index) != 0 }
+        let index = ((y as usize * self.pixels.size.cx as usize + x as usize) * 4) + 3;
+        unsafe { *self.pixels.bits.add(index) != 0 }
     }
 }
 
-impl Drop for Surface {
+impl Drop for LayerPixels {
     fn drop(&mut self) {
         unsafe {
             if !self.bitmap.is_null() {
@@ -1802,7 +1819,7 @@ unsafe fn draw_shelf(graphics: *mut GpGraphics, font: &Typeface, scene: &Scene<'
                 7.0,
                 if tile.hovered { HOVER } else { BUTTON },
             );
-            let preview = rect(card.X + 5.0, card.Y + 4.0, card.Width - 10.0, 50.0);
+            let preview = layout.tile_preview(slot);
             if let Some(image) = tile.preview {
                 image.draw_fit(graphics, preview);
             } else {
