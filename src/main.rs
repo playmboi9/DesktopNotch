@@ -30,7 +30,6 @@ use std::{
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
-    rc::Rc,
     time::{Duration, Instant},
 };
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -98,7 +97,7 @@ impl ScreenshotIdentity {
 struct FileTile {
     path: PathBuf,
     name: String,
-    preview: Option<Rc<Image>>,
+    preview: Option<Image>,
     kind: String,
     screenshot: Option<ScreenshotIdentity>,
 }
@@ -515,7 +514,7 @@ impl Island {
                 let file = &self.files[index];
                 Tile {
                     name: &file.name,
-                    preview: file.preview.as_deref(),
+                    preview: file.preview.as_ref(),
                     kind: &file.kind,
                     hovered: !self.receiving && !self.outgoing && self.hovered == Some(index),
                     copied: self
@@ -534,7 +533,7 @@ impl Island {
             self.files
                 .iter()
                 .find(|file| &file.path == path)
-                .and_then(|file| file.preview.as_deref())
+                .and_then(|file| file.preview.as_ref())
         });
         unsafe {
             self.surface.draw(
@@ -639,7 +638,7 @@ impl Island {
         self.files.push_front(FileTile {
             path: path.clone(),
             name,
-            preview: preview.map(Rc::new),
+            preview,
             kind,
             screenshot: fingerprint,
         });
@@ -776,6 +775,13 @@ impl Island {
     }
 
     unsafe fn aim(&mut self, hwnd: HWND) {
+        if self
+            .drag_preview
+            .as_ref()
+            .is_some_and(DragPreview::finished)
+        {
+            self.drag_preview = None;
+        }
         let mut cursor = POINT::default();
         let previous_hover = self.hovered;
         let previous_pointer = self.pointer;
@@ -954,18 +960,10 @@ impl Island {
     }
 
     unsafe fn animate(&mut self, hwnd: HWND) {
-        let now = Instant::now();
-        if let Some(preview) = self.drag_preview.as_mut() {
-            if unsafe { preview.frame(now) } {
-                self.request_frame();
-            } else {
-                self.drag_preview = None;
-                unsafe { self.aim(hwnd) };
-            }
-        }
         let Some(previous) = self.frame else {
             return;
         };
+        let now = Instant::now();
         let dt = now.duration_since(previous).as_secs_f32().min(0.10);
         self.frame = Some(now);
 
@@ -1668,14 +1666,11 @@ unsafe fn drag_out(hwnd: HWND) {
                     .iter()
                     .find(|file| file.path == *path)?
                     .preview
-                    .clone()?;
+                    .as_ref()?;
                 unsafe { DragPreview::new(image, bounds, app.scale, app.motion) }
             }),
             DragItem::Text(_) => None,
         };
-        if app.drag_preview.is_some() {
-            app.request_frame();
-        }
         app.outgoing = true;
         app.fading_tile = match &item {
             DragItem::File(path) => Some(path.clone()),
@@ -1714,7 +1709,7 @@ unsafe fn drag_out(hwnd: HWND) {
                     };
                     if !app
                         .drag_preview
-                        .as_mut()
+                        .as_ref()
                         .zip(return_bounds)
                         .is_some_and(|(preview, bounds)| preview.return_to(bounds))
                     {

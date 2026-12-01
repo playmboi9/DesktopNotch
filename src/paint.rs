@@ -28,6 +28,8 @@ const HEIGHT: f32 = 174.0 + 2.0 * SHELF_ROW_HEIGHT;
 pub const OPEN_HEIGHT: f32 = 165.0;
 pub const TOP_OVERDRAW: i32 = 2;
 const LEFT: f32 = 28.0;
+// GDI+ PixelFormat32bppPARGB matches the premultiplied DIB expected by User32.
+const PARGB: i32 = 0x000e200b;
 const RIGHT: f32 = 320.0;
 const RULE_X: f32 = RIGHT - 12.0;
 pub const CONTROL_TRACK_X: f32 = RIGHT;
@@ -515,8 +517,6 @@ impl LayerPixels {
         if pixels.previous.is_null() {
             return None;
         }
-        // GDI+ PixelFormat32bppPARGB matches the premultiplied DIB expected by User32.
-        const PARGB: i32 = 0x000e200b;
         if unsafe {
             GdipCreateBitmapFromScan0(
                 width,
