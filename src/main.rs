@@ -14,6 +14,7 @@ mod paint;
 mod position;
 mod shelf;
 mod typeface;
+mod update;
 
 use mascot::{Eyes, Mascot, Reaction};
 use paint::{
@@ -122,6 +123,7 @@ struct Island {
     surface: Surface,
     config: config::Config,
     settings_error: Option<&'static str>,
+    updater: update::Updater,
     previous_tab: Tab,
     monitor: RECT,
     origin: POINT,
@@ -224,6 +226,7 @@ impl Island {
             surface,
             config,
             settings_error,
+            updater: update::Updater::new(),
             previous_tab: Tab::Media,
             monitor,
             origin,
@@ -508,6 +511,11 @@ impl Island {
         }
     }
     unsafe fn draw(&self, hwnd: HWND) -> bool {
+        let update_button = if self.tab == Tab::Settings {
+            self.updater.button()
+        } else {
+            None
+        };
         let timer = self.timer.text();
         let shelf = self.shelf_layout();
         let history = self
@@ -566,6 +574,8 @@ impl Island {
                     },
                     settings: self.config,
                     settings_error: self.settings_error,
+                    update_button: update_button.as_deref(),
+                    update_message: self.updater.message(),
                     history: &history,
                     history_copied: self.history_copied.is_some(),
                     shelf,
@@ -1328,6 +1338,10 @@ impl Island {
             Setting::Mascot => next.live_emotions = !next.live_emotions,
             Setting::Tongue => next.hide_to_tongue = !next.hide_to_tongue,
             Setting::Center => next.x = 0.5,
+            Setting::Update => {
+                self.updater.click();
+                return;
+            }
             Setting::Exit => {
                 unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
                 return;
@@ -2021,6 +2035,11 @@ unsafe extern "system" fn window(
             match (message, wparam) {
                 (WM_TIMER, STATUS) => {
                     let mut changed = app.refresh_status();
+                    let (update_changed, restart) = app.updater.poll();
+                    if restart {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    changed |= update_changed && app.tab == Tab::Settings;
                     changed |= app.refresh_feeds(hwnd);
                     let timer_was_running = app.timer.running();
                     changed |= app.timer.tick();

@@ -53,6 +53,7 @@ pub enum Setting {
     Tongue,
     Center,
     Exit,
+    Update,
 }
 
 const SETTING_TOGGLES: [(Setting, &str); 3] = [
@@ -75,9 +76,15 @@ const CENTER_SETTING: RectF = RectF {
 };
 const EXIT_SETTING: RectF = RectF {
     X: RIGHT,
-    Y: 95.0,
+    Y: 91.0,
     Width: 180.0,
     Height: 28.0,
+};
+const UPDATE_SETTING: RectF = RectF {
+    X: RIGHT,
+    Y: 121.0,
+    Width: 228.0,
+    Height: 25.0,
 };
 
 fn setting_row(index: usize) -> RectF {
@@ -94,6 +101,9 @@ pub fn setting_at(x: f32, y: f32) -> Option<Setting> {
     }
     if contains(EXIT_SETTING, x, y) {
         return Some(Setting::Exit);
+    }
+    if contains(UPDATE_SETTING, x, y) {
+        return Some(Setting::Update);
     }
     SETTING_TOGGLES
         .into_iter()
@@ -420,6 +430,8 @@ pub struct Scene<'a> {
     pub focus: FocusView<'a>,
     pub settings: crate::config::Config,
     pub settings_error: Option<&'static str>,
+    pub update_button: Option<&'a str>,
+    pub update_message: &'static str,
     pub history: &'a [&'a str],
     pub history_copied: bool,
     pub shelf: ShelfLayout,
@@ -1142,12 +1154,30 @@ unsafe fn draw_settings(graphics: *mut GpGraphics, font: &Typeface, scene: &Scen
             TEXT,
             hovered(scene, EXIT_SETTING),
         );
+        if let Some(title) = scene.update_button {
+            text_control(
+                graphics,
+                font,
+                title,
+                UPDATE_SETTING,
+                TEXT,
+                hovered(scene, UPDATE_SETTING),
+            );
+        }
+        label(
+            graphics,
+            font,
+            scene.update_message,
+            rect(RIGHT, 146.0, 228.0, 16.0),
+            11.0,
+            MUTED,
+        );
         if let Some(error) = scene.settings_error {
             label(
                 graphics,
                 font,
                 error,
-                rect(RIGHT, 125.0, 228.0, 16.0),
+                rect(LEFT, 146.0, 268.0, 16.0),
                 11.0,
                 TEXT,
             );
@@ -1156,7 +1186,7 @@ unsafe fn draw_settings(graphics: *mut GpGraphics, font: &Typeface, scene: &Scen
             graphics,
             font,
             concat!("v", env!("CARGO_PKG_VERSION")),
-            rect(RIGHT + 174.0, 142.0, 54.0, 16.0),
+            rect(RIGHT + 174.0, 42.0, 54.0, 16.0),
             11.0,
             MUTED,
         );

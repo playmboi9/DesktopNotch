@@ -26,6 +26,10 @@
 > [!WARNING]
 > При первом запуске Windows может показать синее окно **«Система Windows защитила ваш компьютер»**. Microsoft Defender SmartScreen может предупредить о запуске файла без цифровой подписи. Продолжайте только если скачали файл из официальных Releases DesktopNotch и доверяете источнику. Нажмите **«Подробнее» → «Выполнить в любом случае»**, если эта кнопка доступна. [О SmartScreen на сайте Microsoft](https://learn.microsoft.com/ru-ru/windows/apps/package-and-deploy/smartscreen-reputation)
 
+## Как обновиться
+
+Откройте настройки островка и нажмите **«Проверить обновления»**. Если доступна свежая версия, появится кнопка **«Обновить»**. DesktopNotch скачает релиз с GitHub и перезапустится. Настройки и файлы на полке сохранятся.
+
 ## Лицензия
 
 DesktopNotch распространяется по [лицензии MIT](LICENSE), а встроенный шрифт Inter — по [SIL Open Font License](assets/Inter-OFL.txt).
